@@ -122,15 +122,15 @@
   }
 }
 
-/* Reduced motion: a still mosaic with a fixed set of lit cells. The elapsed
-   seconds beside it are the sign of progress. */
+/* Reduced motion: a still mosaic with a fixed set of lit cells and no band,
+   which would read as a stray column. The elapsed seconds in the toolbar are
+   the sign of progress. */
 @media (prefers-reduced-motion: reduce) {
   .mv-field {
     transition: none;
   }
   .mv-band {
-    animation: none;
-    transform: translateX(60%);
+    display: none;
   }
   .mv-twinkle-a,
   .mv-twinkle-b {

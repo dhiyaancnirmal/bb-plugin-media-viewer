@@ -335,8 +335,8 @@ function WaitLabel({ label, since }: { label: string; since?: number }) {
       <span role="status" className="sr-only">
         {label}
       </span>
-      <span aria-hidden className="ml-2 text-muted-foreground tabular-nums">
-        {label}
+      <span aria-hidden className="ml-2 shrink-0 text-muted-foreground tabular-nums">
+        Loading
         {seconds >= 1 ? ` ${seconds} s` : ""}
       </span>
     </>
@@ -464,10 +464,10 @@ function MediaViewer({
             <ToolButton label="Next file" icon="ChevronRight" onClick={() => go(1)} />
           </>
         ) : null}
-        <span className="min-w-0 flex-1 truncate px-1 text-xs" title={item.name}>
-          {item.name}
+        <span className="flex min-w-0 flex-1 px-1 text-xs" title={item.name}>
+          <span className="min-w-0 truncate">{item.name}</span>
           {natural && item.kind !== "audio" ? (
-            <span className="ml-2 text-muted-foreground tabular-nums">
+            <span className="ml-2 shrink-0 text-muted-foreground tabular-nums">
               {natural.width} × {natural.height}
             </span>
           ) : null}
@@ -508,7 +508,7 @@ function MediaViewer({
           style={{ touchAction: inline && view.fitted ? "pan-y" : "none" }}
           {...handlers}
         >
-          {waiting ? <LoadingField key={src} resumed={waitShown(waitSince)} image={item.kind === "image" ? imageRef : undefined} /> : null}
+          {waiting ? <LoadingField key={`waiting:${src}`} resumed={waitShown(waitSince)} image={item.kind === "image" ? imageRef : undefined} /> : null}
           {item.kind === "image" ? (
             <img
               key={src}
