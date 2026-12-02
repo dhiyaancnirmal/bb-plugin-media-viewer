@@ -24,9 +24,13 @@
   /* The frame hugs the image's fitted box once its size is known. */
   clip-path: inset(var(--mv-t, 0px) var(--mv-r, 0px) var(--mv-b, 0px) var(--mv-l, 0px));
   /* Cached and fast loads finish before this appears, so they never flash. */
-  opacity: 0;
-  animation: mv-field-in 200ms ease-out 250ms forwards;
+  animation: mv-field-in 200ms ease-out 250ms both;
   transition: clip-path 200ms ease-out;
+}
+
+/* A wait already on screen carries on without fading in again. */
+.mv-field-resumed {
+  animation: none;
 }
 
 .mv-cells,

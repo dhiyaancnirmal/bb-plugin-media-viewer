@@ -309,27 +309,33 @@ function VideoControls({ video }: { video: HTMLVideoElement }) {
 
 const WAIT_SHOWN_MS = 250;
 
-/** What a wait shows: nothing for a quarter second, then the label, then whole seconds from 1. */
-function useWait() {
-  const [elapsed, setElapsed] = useState(0);
+/**
+ * What a wait shows: nothing for a quarter second, then the label, then whole
+ * seconds from 1. `since` carries a wait that began earlier, such as finding
+ * the file before showing it, so the count does not restart.
+ */
+function useWait(since?: number) {
+  const [started] = useState(() => since ?? performance.now());
+  const [elapsed, setElapsed] = useState(() => performance.now() - started);
   useEffect(() => {
-    const started = performance.now();
     const tick = window.setInterval(() => setElapsed(performance.now() - started), 250);
     return () => window.clearInterval(tick);
-  }, []);
+  }, [started]);
   return { shown: elapsed >= WAIT_SHOWN_MS, seconds: Math.floor(elapsed / 1000) };
 }
 
+const waitShown = (since?: number) => since !== undefined && performance.now() - since >= WAIT_SHOWN_MS;
+
 /** Elapsed seconds sit outside the live region so a screen reader announces the wait once. */
-function WaitLabel({ label }: { label: string }) {
-  const { shown, seconds } = useWait();
+function WaitLabel({ label, since }: { label: string; since?: number }) {
+  const { shown, seconds } = useWait(since);
   if (!shown) return null;
   return (
     <>
       <span role="status" className="sr-only">
         {label}
       </span>
-      <span aria-hidden className="shrink-0 text-xs text-muted-foreground tabular-nums">
+      <span aria-hidden className="ml-2 text-muted-foreground tabular-nums">
         {label}
         {seconds >= 1 ? ` ${seconds} s` : ""}
       </span>
@@ -342,7 +348,7 @@ function WaitLabel({ label }: { label: string }) {
  * pixels over it as they arrive. Once the browser knows the image's size, the
  * mosaic shrinks to the box the image will fill, so it never outlasts the file.
  */
-function LoadingField({ image }: { image?: RefObject<HTMLImageElement | null> }) {
+function LoadingField({ image, resumed }: { image?: RefObject<HTMLImageElement | null>; resumed?: boolean }) {
   const field = useRef<HTMLDivElement>(null);
   const [natural, setNatural] = useState<Size | null>(null);
   const [room, setRoom] = useState<Size | null>(null);
@@ -372,7 +378,7 @@ function LoadingField({ image }: { image?: RefObject<HTMLImageElement | null> })
     return { "--mv-t": `${y}px`, "--mv-b": `${y}px`, "--mv-l": `${x}px`, "--mv-r": `${x}px` } as React.CSSProperties;
   })();
   return (
-    <div ref={field} aria-hidden className="mv-field bg-background text-foreground" style={box}>
+    <div ref={field} aria-hidden className={`mv-field bg-background text-foreground${resumed ? " mv-field-resumed" : ""}`} style={box}>
       <div className="mv-cells">
         <div className="mv-band" />
       </div>
@@ -382,8 +388,22 @@ function LoadingField({ image }: { image?: RefObject<HTMLImageElement | null> })
   );
 }
 
-function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem[]; start: number; inline: boolean; onOpenInPanel?: (item: MediaItem) => void }) {
+function MediaViewer({
+  items,
+  start,
+  inline,
+  since,
+  onOpenInPanel,
+}: {
+  items: MediaItem[];
+  start: number;
+  inline: boolean;
+  /** When the open began, so a wait that started while finding the file carries on. */
+  since: number;
+  onOpenInPanel?: (item: MediaItem) => void;
+}) {
   const [index, setIndex] = useState(start);
+  const [firstUrl] = useState(() => items[start]?.url);
   useEffect(() => setIndex(start), [start]);
   const item = items[index] ?? items[0];
   // Keyed by URL: a cached file can load before an effect could reset state.
@@ -396,6 +416,7 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const waiting = !natural && !failed && item.kind !== "audio";
+  const waitSince = item.url === firstUrl ? since : undefined;
   const captureWheel = useCallback((view: View) => !inline || !view.fitted, [inline]);
   const { viewport, view, fit, zoomTo, handlers } = usePanZoom(natural, captureWheel);
   const go = (offset: number) => setIndex((current) => (current + offset + items.length) % items.length);
@@ -450,8 +471,8 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
               {natural.width} × {natural.height}
             </span>
           ) : null}
+          {waiting ? <WaitLabel key={src} since={waitSince} label={item.kind === "video" ? "Loading video" : "Loading image"} /> : null}
         </span>
-        {waiting ? <WaitLabel key={src} label={item.kind === "video" ? "Loading video" : "Loading image"} /> : null}
         {zoomable ? (
           <>
             <ToolButton label="Zoom out" icon="ZoomOut" onClick={() => zoomTo(view.scale / STEP)} />
@@ -487,7 +508,7 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
           style={{ touchAction: inline && view.fitted ? "pan-y" : "none" }}
           {...handlers}
         >
-          {waiting ? <LoadingField key={src} image={item.kind === "image" ? imageRef : undefined} /> : null}
+          {waiting ? <LoadingField key={src} resumed={waitShown(waitSince)} image={item.kind === "image" ? imageRef : undefined} /> : null}
           {item.kind === "image" ? (
             <img
               key={src}
@@ -526,7 +547,14 @@ function Message({ children, tone = "muted" }: { children: ReactNode; tone?: "mu
   );
 }
 
-/** The wait before BB has found the file: the same mosaic with the file's name over it. */
+/** When this file's open began; a different file starts a new count. */
+function useOpenedAt(file: string) {
+  const opened = useRef({ file, at: performance.now() });
+  if (opened.current.file !== file) opened.current = { file, at: performance.now() };
+  return opened.current.at;
+}
+
+/** The wait before BB has found the file:the same mosaic with the file's name over it. */
 function Resolving({ file }: { file: string }) {
   const name = file.split("/").pop() || file;
   const { shown, seconds } = useWait();
@@ -547,6 +575,7 @@ function Resolving({ file }: { file: string }) {
 
 function PanelViewer({ path, source, Original }: PluginFileOpenerProps) {
   const [original, setOriginal] = useState(false);
+  const since = useOpenedAt(path);
   const { resolved, error } = useResolved(
     {
       kind: source.kind,
@@ -568,12 +597,13 @@ function PanelViewer({ path, source, Original }: PluginFileOpenerProps) {
       </Message>
     );
   if (!resolved) return <Resolving file={path} />;
-  return <MediaViewer items={resolved.items} start={resolved.index} inline={false} />;
+  return <MediaViewer items={resolved.items} start={resolved.index} inline={false} since={since} />;
 }
 
 function InlineViewer({ attributes, message }: PluginMessageDirectiveProps) {
   const navigate = useBbNavigate();
   const file = (attributes.file ?? "").trim();
+  const since = useOpenedAt(file);
   const requested = attributes.source?.trim();
   const kind: MediaSource["kind"] = file.startsWith("/") ? "host" : requested === "thread-storage" ? "thread-storage" : "workspace";
   const height = Math.min(1600, Math.max(200, Number(attributes.height) || 520));
@@ -594,6 +624,7 @@ function InlineViewer({ attributes, message }: PluginMessageDirectiveProps) {
       items={resolved.items}
       start={resolved.index}
       inline
+      since={since}
       onOpenInPanel={(item) => item.target && navigate.experimental_openFilePreview({ target: item.target, location: null })}
     />
   );
