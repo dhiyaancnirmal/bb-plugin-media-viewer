@@ -1,7 +1,7 @@
 // bb-plugin-media-viewer frontend: one zoomable, pannable viewer for images,
 // videos and audio. It replaces BB's preview for media files in the right
 // panel and renders the `::media{file="..."}` directive inline in chat.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   definePluginApp,
   experimental_Icon as Icon,
@@ -12,6 +12,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS } from "./media.ts";
 import type { MediaItem, MediaSource, rpcContract } from "./server.ts";
+import "./loading.css";
 
 const MAX_SCALE = 32;
 const STEP = 1.25;
@@ -306,6 +307,81 @@ function VideoControls({ video }: { video: HTMLVideoElement }) {
   );
 }
 
+const WAIT_SHOWN_MS = 250;
+
+/** What a wait shows: nothing for a quarter second, then the label, then whole seconds from 1. */
+function useWait() {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const started = performance.now();
+    const tick = window.setInterval(() => setElapsed(performance.now() - started), 250);
+    return () => window.clearInterval(tick);
+  }, []);
+  return { shown: elapsed >= WAIT_SHOWN_MS, seconds: Math.floor(elapsed / 1000) };
+}
+
+/** Elapsed seconds sit outside the live region so a screen reader announces the wait once. */
+function WaitLabel({ label }: { label: string }) {
+  const { shown, seconds } = useWait();
+  if (!shown) return null;
+  return (
+    <>
+      <span role="status" className="sr-only">
+        {label}
+      </span>
+      <span aria-hidden className="shrink-0 text-xs text-muted-foreground tabular-nums">
+        {label}
+        {seconds >= 1 ? ` ${seconds} s` : ""}
+      </span>
+    </>
+  );
+}
+
+/**
+ * Pixel mosaic behind a loading image or video. The image paints its real
+ * pixels over it as they arrive. Once the browser knows the image's size, the
+ * mosaic shrinks to the box the image will fill, so it never outlasts the file.
+ */
+function LoadingField({ image }: { image?: RefObject<HTMLImageElement | null> }) {
+  const field = useRef<HTMLDivElement>(null);
+  const [natural, setNatural] = useState<Size | null>(null);
+  const [room, setRoom] = useState<Size | null>(null);
+  useEffect(() => {
+    if (!image) return;
+    const poll = window.setInterval(() => {
+      const element = image.current;
+      if (element?.naturalWidth) {
+        setNatural({ width: element.naturalWidth, height: element.naturalHeight });
+        window.clearInterval(poll);
+      }
+    }, 150);
+    return () => window.clearInterval(poll);
+  }, [image]);
+  useEffect(() => {
+    const element = field.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => setRoom({ width: element.clientWidth, height: element.clientHeight }));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const box = (() => {
+    if (!natural || !room) return {};
+    const scale = Math.min(1, room.width / natural.width, room.height / natural.height);
+    const x = (room.width - natural.width * scale) / 2;
+    const y = (room.height - natural.height * scale) / 2;
+    return { "--mv-t": `${y}px`, "--mv-b": `${y}px`, "--mv-l": `${x}px`, "--mv-r": `${x}px` } as React.CSSProperties;
+  })();
+  return (
+    <div ref={field} aria-hidden className="mv-field bg-background text-foreground" style={box}>
+      <div className="mv-cells">
+        <div className="mv-band" />
+      </div>
+      <div className="mv-twinkle mv-twinkle-a" />
+      <div className="mv-twinkle mv-twinkle-b" />
+    </div>
+  );
+}
+
 function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem[]; start: number; inline: boolean; onOpenInPanel?: (item: MediaItem) => void }) {
   const [index, setIndex] = useState(start);
   useEffect(() => setIndex(start), [start]);
@@ -318,6 +394,8 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
   const setNatural = (size: Size) => setLoaded({ url: item.url, size });
   const setFailed = () => setFailedUrl(item.url);
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
+  const waiting = !natural && !failed && item.kind !== "audio";
   const captureWheel = useCallback((view: View) => !inline || !view.fitted, [inline]);
   const { viewport, view, fit, zoomTo, handlers } = usePanZoom(natural, captureWheel);
   const go = (offset: number) => setIndex((current) => (current + offset + items.length) % items.length);
@@ -373,6 +451,7 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
             </span>
           ) : null}
         </span>
+        {waiting ? <WaitLabel key={src} label={item.kind === "video" ? "Loading video" : "Loading image"} /> : null}
         {zoomable ? (
           <>
             <ToolButton label="Zoom out" icon="ZoomOut" onClick={() => zoomTo(view.scale / STEP)} />
@@ -408,9 +487,11 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
           style={{ touchAction: inline && view.fitted ? "pan-y" : "none" }}
           {...handlers}
         >
+          {waiting ? <LoadingField key={src} image={item.kind === "image" ? imageRef : undefined} /> : null}
           {item.kind === "image" ? (
             <img
               key={src}
+              ref={imageRef}
               src={src}
               alt={item.name}
               draggable={false}
@@ -430,7 +511,6 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
               onError={setFailed}
             />
           )}
-          {!natural ? <div className="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">Loading…</div> : null}
         </div>
       )}
       {item.kind === "video" && video && !failed ? <VideoControls video={video} /> : null}
@@ -442,6 +522,25 @@ function Message({ children, tone = "muted" }: { children: ReactNode; tone?: "mu
   return (
     <div className={tone === "error" ? "p-3 text-sm text-destructive" : "flex h-full items-center justify-center p-3 text-xs text-muted-foreground"}>
       {children}
+    </div>
+  );
+}
+
+/** The wait before BB has found the file: the same mosaic with the file's name over it. */
+function Resolving({ file }: { file: string }) {
+  const name = file.split("/").pop() || file;
+  const { shown, seconds } = useWait();
+  return (
+    <div className="relative h-full min-h-24 overflow-hidden">
+      <LoadingField />
+      {shown ? (
+        <div className="absolute inset-0 flex items-center justify-center p-3">
+          <span role="status" className="min-w-0 max-w-full truncate rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground">
+            Finding {name}
+            {seconds >= 1 ? <span aria-hidden className="tabular-nums"> {seconds} s</span> : null}
+          </span>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -468,7 +567,7 @@ function PanelViewer({ path, source, Original }: PluginFileOpenerProps) {
         </button>
       </Message>
     );
-  if (!resolved) return <Message>Loading…</Message>;
+  if (!resolved) return <Resolving file={path} />;
   return <MediaViewer items={resolved.items} start={resolved.index} inline={false} />;
 }
 
@@ -489,7 +588,7 @@ function InlineViewer({ attributes, message }: PluginMessageDirectiveProps) {
       Could not show {file}: {error}
     </Message>
   ) : !resolved ? (
-    <Message>Loading {file}…</Message>
+    <Resolving file={file} />
   ) : (
     <MediaViewer
       items={resolved.items}

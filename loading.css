@@ -1,0 +1,136 @@
+/*
+ * Loading field for Media Viewer: a pixel mosaic that sits behind the image
+ * while it downloads. The browser paints the real pixels over it as they
+ * arrive, so the mosaic recedes by being covered; nothing waits for it.
+ *
+ * Direction comes from Image FX (libraries.dev/image): a gapped grid of square
+ * cells, a travelling highlight band and sparse cells that flicker. Image FX
+ * runs that in a WebGL shader and composites the finished image itself. Here
+ * it is CSS only, so the real partial pixels stay on screen. The grid is a
+ * static mask; only transform and opacity animate, so the work stays on the
+ * compositor while the browser decodes a large file.
+ *
+ * Colour comes from the host theme through `currentColor` (set by the
+ * `text-foreground` class on the field) and `--background`.
+ */
+
+.mv-field {
+  --mv-cell: 12px;
+  --mv-dot: 10px;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  /* The frame hugs the image's fitted box once its size is known. */
+  clip-path: inset(var(--mv-t, 0px) var(--mv-r, 0px) var(--mv-b, 0px) var(--mv-l, 0px));
+  /* Cached and fast loads finish before this appears, so they never flash. */
+  opacity: 0;
+  animation: mv-field-in 200ms ease-out 250ms forwards;
+  transition: clip-path 200ms ease-out;
+}
+
+.mv-cells,
+.mv-twinkle {
+  position: absolute;
+  inset: 0;
+  -webkit-mask-image:
+    repeating-linear-gradient(90deg, #000 0 var(--mv-dot), transparent var(--mv-dot) var(--mv-cell)),
+    repeating-linear-gradient(0deg, #000 0 var(--mv-dot), transparent var(--mv-dot) var(--mv-cell));
+  mask-image:
+    repeating-linear-gradient(90deg, #000 0 var(--mv-dot), transparent var(--mv-dot) var(--mv-cell)),
+    repeating-linear-gradient(0deg, #000 0 var(--mv-dot), transparent var(--mv-dot) var(--mv-cell));
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+}
+
+.mv-cells {
+  overflow: hidden;
+  background: color-mix(in oklab, currentColor 7%, transparent);
+}
+
+.mv-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, currentColor 20%, transparent) 50%, transparent);
+  animation: mv-band 2.6s linear infinite;
+}
+
+/* Two sparse sets of brighter cells at unrelated periods read as flicker. */
+.mv-twinkle {
+  background: color-mix(in oklab, currentColor 26%, transparent);
+  opacity: 0;
+}
+
+.mv-twinkle-a {
+  -webkit-mask-image: var(--mv-pick-a);
+  mask-image: var(--mv-pick-a);
+  -webkit-mask-size: 96px 72px;
+  mask-size: 96px 72px;
+  -webkit-mask-composite: source-over;
+  mask-composite: add;
+  animation: mv-twinkle 2.1s linear infinite;
+}
+
+.mv-twinkle-b {
+  -webkit-mask-image: var(--mv-pick-b);
+  mask-image: var(--mv-pick-b);
+  -webkit-mask-size: 108px 84px;
+  mask-size: 108px 84px;
+  -webkit-mask-composite: source-over;
+  mask-composite: add;
+  animation: mv-twinkle 3.1s linear -1.2s infinite;
+}
+
+/* Cell picks: 10px squares on the 12px grid at scattered positions. */
+.mv-field {
+  --mv-pick-a: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='96' height='72'%3E%3Cg fill='%23000'%3E%3Crect x='12' y='0' width='10' height='10'/%3E%3Crect x='60' y='12' width='10' height='10'/%3E%3Crect x='36' y='24' width='10' height='10'/%3E%3Crect x='84' y='36' width='10' height='10'/%3E%3Crect x='0' y='48' width='10' height='10'/%3E%3Crect x='48' y='60' width='10' height='10'/%3E%3C/g%3E%3C/svg%3E");
+  --mv-pick-b: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='108' height='84'%3E%3Cg fill='%23000'%3E%3Crect x='72' y='0' width='10' height='10'/%3E%3Crect x='24' y='12' width='10' height='10'/%3E%3Crect x='96' y='24' width='10' height='10'/%3E%3Crect x='48' y='36' width='10' height='10'/%3E%3Crect x='12' y='60' width='10' height='10'/%3E%3Crect x='72' y='72' width='10' height='10'/%3E%3C/g%3E%3C/svg%3E");
+}
+
+@keyframes mv-field-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mv-band {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+@keyframes mv-twinkle {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Reduced motion: a still mosaic with a fixed set of lit cells. The elapsed
+   seconds beside it are the sign of progress. */
+@media (prefers-reduced-motion: reduce) {
+  .mv-field {
+    transition: none;
+  }
+  .mv-band {
+    animation: none;
+    transform: translateX(60%);
+  }
+  .mv-twinkle-a,
+  .mv-twinkle-b {
+    animation: none;
+    opacity: 0.6;
+  }
+}
