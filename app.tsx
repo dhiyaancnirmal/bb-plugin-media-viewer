@@ -17,6 +17,13 @@ const MAX_SCALE = 32;
 const STEP = 1.25;
 const FRAME_SECONDS = 1 / 30;
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
+const LOADING_IMAGE_FIT = {
+  position: "absolute",
+  inset: 0,
+  width: "100%",
+  height: "100%",
+  objectFit: "scale-down",
+} as const;
 
 type Size = { width: number; height: number };
 type View = { scale: number; x: number; y: number; fitted: boolean };
@@ -407,7 +414,7 @@ function MediaViewer({ items, start, inline, onOpenInPanel }: { items: MediaItem
               src={src}
               alt={item.name}
               draggable={false}
-              style={placed}
+              style={natural ? placed : LOADING_IMAGE_FIT}
               onLoad={(event) => setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
               onError={setFailed}
             />
