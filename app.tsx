@@ -335,7 +335,7 @@ function WaitLabel({ label, since }: { label: string; since?: number }) {
       <span role="status" className="sr-only">
         {label}
       </span>
-      <span aria-hidden className="ml-2 shrink-0 text-muted-foreground tabular-nums">
+      <span aria-hidden className="mv-meta ml-2 min-w-0 shrink-[1000] truncate text-muted-foreground tabular-nums">
         Loading
         {seconds >= 1 ? ` ${seconds} s` : ""}
       </span>
@@ -454,7 +454,7 @@ function MediaViewer({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background text-foreground" onKeyDown={onKeyDown}>
-      <div className="flex min-h-9 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
+      <div className="mv-bar flex min-h-9 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
         {items.length > 1 ? (
           <>
             <ToolButton label="Previous file" icon="ChevronLeft" onClick={() => go(-1)} />
@@ -467,7 +467,7 @@ function MediaViewer({
         <span className="flex min-w-[5.5rem] flex-1 overflow-hidden px-1 text-xs" title={item.name}>
           <span className="min-w-0 truncate">{item.name}</span>
           {natural && item.kind !== "audio" ? (
-            <span className="ml-2 shrink-0 text-muted-foreground tabular-nums">
+            <span className="mv-meta ml-2 min-w-0 shrink-[1000] truncate text-muted-foreground tabular-nums">
               {natural.width} × {natural.height}
             </span>
           ) : null}

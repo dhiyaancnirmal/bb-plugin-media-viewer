@@ -138,3 +138,20 @@
     opacity: 0.6;
   }
 }
+
+/*
+ * The toolbar keeps the file name legible. Its status and dimensions give way
+ * first: they shrink before the name does, and below this toolbar width they
+ * are dropped (the loading state is still announced through role="status").
+ * Hiding them in both states keeps the toolbar's height the same while loading
+ * and once loaded.
+ */
+.mv-bar {
+  container-type: inline-size;
+}
+
+@container (max-width: 28rem) {
+  .mv-meta {
+    display: none;
+  }
+}
