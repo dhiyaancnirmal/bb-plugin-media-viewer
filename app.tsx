@@ -464,7 +464,7 @@ function MediaViewer({
             <ToolButton label="Next file" icon="ChevronRight" onClick={() => go(1)} />
           </>
         ) : null}
-        <span className="flex min-w-0 flex-1 px-1 text-xs" title={item.name}>
+        <span className="flex min-w-[5.5rem] flex-1 overflow-hidden px-1 text-xs" title={item.name}>
           <span className="min-w-0 truncate">{item.name}</span>
           {natural && item.kind !== "audio" ? (
             <span className="ml-2 shrink-0 text-muted-foreground tabular-nums">
