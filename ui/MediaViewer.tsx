@@ -450,7 +450,7 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
 
   return (
     <div ref={root} className="flex h-full min-h-0 flex-col bg-background text-foreground" onKeyDown={onKeyDown}>
-      <div className="relative flex min-h-9 shrink-0 flex-wrap items-center gap-0.5 border-b border-border px-1.5 py-1">
+      <div className="@container relative flex min-h-9 shrink-0 flex-wrap items-center gap-0.5 border-b border-border px-1.5 py-1">
         {canStep || listing ? (
           <div className="flex shrink-0 items-center" aria-busy={listing}>
             <ToolButton label="Previous file" shortcut="ArrowLeft" icon={icons.prev} disabled={!canStep} onClick={() => data.go(-1)} />
@@ -460,12 +460,13 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
             <ToolButton label="Next file" shortcut="ArrowRight" icon={icons.next} disabled={!canStep} onClick={() => data.go(1)} />
           </div>
         ) : null}
-        <div className="flex min-w-0 flex-1 items-center gap-2 px-1 text-xs">
+        {/* Never narrower than a readable name: below that the row wraps instead of overlapping the buttons. */}
+        <div className="flex min-w-20 flex-1 items-center gap-2 overflow-hidden px-1 text-xs">
           <span className="truncate" title={data.name}>
             {data.name}
           </span>
           {natural && zoomable ? (
-            <span className="shrink-0 text-muted-foreground tabular-nums">
+            <span className="shrink-0 text-muted-foreground tabular-nums @max-2xl:hidden">
               {natural.width} × {natural.height}
             </span>
           ) : null}
@@ -487,12 +488,13 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
               100%
             </span>
             <ToolButton label="Zoom in" shortcut="+" icon={icons.zoomIn} onClick={() => stage.current?.zoomBy(STEP, true)} />
-            <TextButton label="Fit to view" shortcut="0" onClick={() => stage.current?.fit(true)}>
+            <TextButton label="Fit to view" shortcut="0" className="@max-xl:hidden" onClick={() => stage.current?.fit(true)}>
               Fit
             </TextButton>
             <TextButton
               label="Actual size"
               shortcut="1"
+              className="@max-xl:hidden"
               onClick={() => {
                 stage.current?.zoomTo(1, true);
                 startUpgrade();
