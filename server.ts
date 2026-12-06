@@ -1220,6 +1220,13 @@ export default async function plugin(bb: BbPluginApi) {
     const handle = getHandle(id);
     if (!handle) return plain(404, "This media link expired.");
     if (handle.blocked) return plain(403, "This file links outside its folder.");
+    // A versioned URL whose derived file is already on disk needs no freshness
+    // check: cache files are immutable per version, so skip the host round trip.
+    if (v && variant !== "original") {
+      const key = keyFor(variant as Variant, handle);
+      const entry = cache.peekVersion(key) === v ? cache.get(key, v) : null;
+      if (entry) return serveEntry(request, entry, variant as Variant, v);
+    }
     switch (variant as Variant) {
       case "original":
         return serveOriginal(request, handle, v);

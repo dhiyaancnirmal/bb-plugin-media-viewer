@@ -534,4 +534,36 @@ describe.skipIf(!hasFfmpeg)("with ffmpeg", () => {
       fs.rmSync(file, { force: true });
     }
   });
+
+  it("serves a cached versioned faststart range with no host round trip, even after the freshness window", async () => {
+    const actual = await vi.importActual<typeof import("../transcode.ts")>("../transcode.ts");
+    vi.mocked(transcode.detectTools).mockImplementation(actual.detectTools);
+    const file = path.join(remoteDir, "seek.mp4");
+    endMoovVideo(file);
+    const calls: ExperimentalFakeHostRpcCall[] = [];
+    const harness = await load({
+      hostRpc: (call) => {
+        calls.push(call);
+        const stat = fs.statSync(file);
+        const base = { version: `${Math.floor(stat.mtimeMs)}-${stat.size}`, sizeBytes: stat.size, mtimeMs: Math.floor(stat.mtimeMs) };
+        if ((call.input as { knownVersion: string | null }).knownVersion === base.version) return { unchanged: true, ...base };
+        return { unchanged: false, ...base, moovAtEnd: true, width: 320, height: 180, durationSec: 2, fps: 50, codec: "h264", poster: null };
+      },
+    });
+    try {
+      const item = await resolve(harness, file, remoteSource);
+      const ready = await waitFor(async () => {
+        const { item: next } = (await harness.callRpc("status", { id: item.id })) as { item: MediaItem };
+        return next.urls.faststart ? next : null;
+      }, 15_000);
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+      const before = calls.length;
+      const response = await get(harness, ready.urls.faststart!, { range: "bytes=0-99" });
+      expect(response.status).toBe(206);
+      expect((await response.arrayBuffer()).byteLength).toBe(100);
+      expect(calls.length).toBe(before);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
 });
