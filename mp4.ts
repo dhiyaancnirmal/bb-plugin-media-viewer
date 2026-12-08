@@ -25,6 +25,7 @@ function fourcc(bytes: Uint8Array, offset: number): string {
 
 export async function inspectMp4(readAt: ReadAt, fileSize: number): Promise<Mp4Layout> {
   const layout: Mp4Layout = { isMp4: false, moovOffset: null, mdatOffset: null, moovAtEnd: null };
+  if (!Number.isFinite(fileSize) || fileSize < 8) return layout;
   let offset = 0;
   for (let index = 0; index < MAX_BOXES && offset + 8 <= fileSize; index++) {
     const header = await readAt(offset, 16);
@@ -40,7 +41,7 @@ export async function inspectMp4(readAt: ReadAt, fileSize: number): Promise<Mp4L
       // 64-bit largesize follows the type.
       if (header.length < 16) break;
       size = view.getUint32(8) * 2 ** 32 + view.getUint32(12);
-      if (size < 16) break;
+      if (!Number.isSafeInteger(size) || size < 16) break;
     } else if (size === 0) {
       // Box extends to the end of the file.
       size = fileSize - offset;
@@ -48,7 +49,7 @@ export async function inspectMp4(readAt: ReadAt, fileSize: number): Promise<Mp4L
       break;
     }
     // A box that claims to run past the end means a truncated or corrupt file.
-    if (offset + size > fileSize) break;
+    if (!Number.isSafeInteger(offset + size) || offset + size > fileSize) break;
     if (type === "moov" && layout.moovOffset === null) layout.moovOffset = offset;
     if (type === "mdat" && layout.mdatOffset === null) layout.mdatOffset = offset;
     if (layout.moovOffset !== null && layout.mdatOffset !== null) break;

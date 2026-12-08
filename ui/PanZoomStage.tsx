@@ -131,9 +131,15 @@ export const PanZoomStage = forwardRef<StageHandle, Props>(function PanZoomStage
     [zoomAt, fit],
   );
 
-  // Fit before paint whenever the content's size or rotation changes: no jump.
+  // Fit before paint whenever the content's size or rotation changes; clear transform while loading progressively.
   useLayoutEffect(() => {
-    if (natural) fit();
+    if (natural) {
+      fit();
+    } else if (content.current) {
+      content.current.style.transition = "none";
+      content.current.style.transform = "";
+      content.current.style.imageRendering = "";
+    }
   }, [natural, rotation, fit]);
 
   useEffect(() => {
@@ -237,13 +243,12 @@ export const PanZoomStage = forwardRef<StageHandle, Props>(function PanZoomStage
     >
       <div
         ref={content}
-        className="absolute left-0 top-0"
-        style={{
-          width: natural?.width,
-          height: natural?.height,
-          transformOrigin: "0 0",
-          visibility: natural ? "visible" : "hidden",
-        }}
+        className={natural ? "absolute left-0 top-0" : "absolute inset-0 size-full"}
+        style={
+          natural
+            ? { width: natural.width, height: natural.height, transformOrigin: "0 0" }
+            : { transformOrigin: "0 0" }
+        }
       >
         {children}
       </div>

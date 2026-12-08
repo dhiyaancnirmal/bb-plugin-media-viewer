@@ -1,6 +1,7 @@
 // Data flow for the viewer: two-phase resolution (the file itself first,
 // its folder second), stale-result cancellation when stepping quickly,
-// adjacent prefetch, background-artifact polling and handle-expiry recovery.
+// folder-level listing coalescing across inline directives, adjacent prefetch,
+// background-artifact polling and handle-expiry recovery.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { MediaItem, MediaSource, SiblingStub, rpcContract } from "../server.ts";
@@ -18,10 +19,21 @@ export function prefersReducedMotion(): boolean {
 const POLL_MS = 2_000;
 const POLL_LIMIT = 45;
 const PREFETCH_DELAY_MS = 180;
+const SIBLING_CACHE_TTL_MS = 5_000;
 
 /** Items resolved during this page's life, so stepping back is instant. */
 const itemCache = new Map<string, MediaItem>();
+const inFlightResolve = new Map<string, Promise<MediaItem>>();
+const siblingCache = new Map<string, { at: number; promise: Promise<SiblingStub[]> }>();
+
 const cacheKey = (source: MediaSource, path: string) => JSON.stringify([source, path]);
+const folderOf = (file: string) => {
+  const normal = file.replace(/\\/g, "/");
+  const slash = normal.lastIndexOf("/");
+  return slash < 0 ? "." : slash === 0 ? "/" : normal.slice(0, slash);
+};
+const folderKey = (source: MediaSource, file: string) => JSON.stringify([source, folderOf(file)]);
+
 function remember(key: string, item: MediaItem) {
   itemCache.delete(key);
   itemCache.set(key, item);
@@ -39,12 +51,15 @@ export type ViewerData = {
   name: string;
   go: (offset: number) => void;
   goTo: (index: number) => void;
+  /** Fetch current server status for this item (used while background compat transcode runs). */
+  pollStatus: () => Promise<MediaItem | null>;
   /** Re-resolve after a media URL failed; resolves false if nothing changed. */
   recover: () => Promise<boolean>;
 };
 
-export function useViewerData(source: MediaSource | null, initialPath: string): ViewerData {
+export function useViewerData(source: MediaSource | null, initialPath: string, options: { inline?: boolean } = {}): ViewerData {
   const rpc = useRpc<typeof rpcContract>();
+  const inline = Boolean(options.inline);
   const sourceKey = JSON.stringify(source);
   // `source` objects are rebuilt every render; key work on their content.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -55,28 +70,39 @@ export function useViewerData(source: MediaSource | null, initialPath: string): 
   const [siblings, setSiblings] = useState<SiblingStub[]>([]);
   const [index, setIndex] = useState(0);
   const [listed, setListed] = useState(false);
+  const [stepped, setStepped] = useState(false);
   const generation = useRef(0);
 
   useEffect(() => {
     setPath(initialPath);
+    setStepped(false);
   }, [initialPath, sourceKey]);
 
-  // Phase 1: the file itself.
+  // Phase 1: the file itself (deduped across simultaneous viewers for the same file).
   const resolve = useCallback(
-    (target: string, options: { force?: boolean } = {}) => {
+    (target: string, resolveOptions: { force?: boolean } = {}) => {
       if (!stableSource) return Promise.resolve(null);
       const run = ++generation.current;
       const key = cacheKey(stableSource, target);
-      const known = options.force ? null : itemCache.get(key);
+      const known = resolveOptions.force ? null : itemCache.get(key);
       if (known) {
         setItem(known);
         setError(null);
-      } else if (!options.force) {
+      } else if (!resolveOptions.force) {
         setItem(null);
         setError(null);
       }
-      return rpc.call("resolvePrimary", { source: stableSource, path: target }).then(
-        ({ item: next }) => {
+      let request = resolveOptions.force ? undefined : inFlightResolve.get(key);
+      if (!request) {
+        const clear = () => {
+          if (inFlightResolve.get(key) === request) inFlightResolve.delete(key);
+        };
+        request = rpc.call("resolvePrimary", { source: stableSource, path: target }).then(({ item: next }) => next);
+        inFlightResolve.set(key, request);
+        request.then(clear, clear);
+      }
+      return request.then(
+        (next) => {
           remember(key, next);
           if (run === generation.current) setItem(next);
           return next;
@@ -94,21 +120,36 @@ export function useViewerData(source: MediaSource | null, initialPath: string): 
     void resolve(path);
   }, [resolve, path]);
 
-  // Phase 2: the folder, once per opened file. Never blocks the first frame.
+  // Phase 2: the folder, coalesced per folder so multiple inline `::media` directives share one RPC.
   useEffect(() => {
     if (!stableSource) return;
     let live = true;
     setSiblings([]);
     setIndex(0);
     setListed(false);
-    rpc.call("listSiblings", { source: stableSource, path: initialPath }).then(
-      (listing) => {
+    const key = folderKey(stableSource, initialPath);
+    const cached = siblingCache.get(key);
+    let promise = cached && Date.now() - cached.at < SIBLING_CACHE_TTL_MS ? cached.promise : undefined;
+    if (!promise) {
+      promise = rpc.call("listSiblings", { source: stableSource, path: initialPath }).then((listing) => listing.items);
+      siblingCache.delete(key);
+      siblingCache.set(key, { at: Date.now(), promise });
+      if (siblingCache.size > 100) siblingCache.delete(siblingCache.keys().next().value!);
+      promise.catch(() => {
+        if (siblingCache.get(key)?.promise === promise) siblingCache.delete(key);
+      });
+    }
+    promise.then(
+      (items) => {
         if (!live) return;
-        setSiblings(listing.items);
-        setIndex(listing.index);
+        const found = items.findIndex((entry) => entry.path === initialPath);
+        setSiblings(items);
+        setIndex(found >= 0 ? found : 0);
         setListed(true);
       },
-      () => live && setListed(true),
+      () => {
+        if (live) setListed(true);
+      },
     );
     return () => {
       live = false;
@@ -119,6 +160,7 @@ export function useViewerData(source: MediaSource | null, initialPath: string): 
     (next: number) => {
       if (!siblings.length) return;
       const wrapped = (next + siblings.length) % siblings.length;
+      setStepped(true);
       setIndex(wrapped);
       setPath(siblings[wrapped].path);
     },
@@ -126,56 +168,94 @@ export function useViewerData(source: MediaSource | null, initialPath: string): 
   );
   const go = useCallback((offset: number) => goTo(index + offset), [goTo, index]);
 
-  // Warm the neighbours once the current file settles.
+  // Warm neighbours once the current file settles. For inline chat directives,
+  // wait until the user steps so rendering many directives never storms the server.
   useEffect(() => {
-    if (!stableSource || !item || siblings.length < 2) return;
+    if (!stableSource || !item || siblings.length < 2 || (inline && !stepped)) return;
     const neighbours = [siblings[(index + 1) % siblings.length], siblings[(index - 1 + siblings.length) % siblings.length]].filter(
       (entry, position, list) => entry && entry.path !== siblings[index]?.path && list.indexOf(entry) === position,
     );
     const timer = setTimeout(() => {
-      void rpc.call("prefetch", { ids: neighbours.flatMap((entry) => (entry.id ? [entry.id] : [])) }).catch(() => undefined);
+      const ids = neighbours.flatMap((entry) => (entry.id ? [entry.id] : []));
+      if (ids.length) void rpc.call("prefetch", { ids }).catch(() => undefined);
       for (const entry of neighbours) {
         const key = cacheKey(stableSource, entry.path);
-        if (itemCache.has(key)) continue;
-        rpc.call("resolvePrimary", { source: stableSource, path: entry.path }).then(({ item: next }) => {
-          remember(key, next);
-          const warm = next.urls.preview ?? (next.kind === "image" ? next.urls.original : next.urls.poster);
-          if (warm) new Image().src = absolute(warm);
-        }, () => undefined);
+        if (itemCache.has(key) || inFlightResolve.has(key)) continue;
+        const req = rpc.call("resolvePrimary", { source: stableSource, path: entry.path }).then(({ item: next }) => next);
+        inFlightResolve.set(key, req);
+        const clear = () => {
+          if (inFlightResolve.get(key) === req) inFlightResolve.delete(key);
+        };
+        req.then(
+          (next) => {
+            clear();
+            remember(key, next);
+            const warm = next.urls.preview ?? (next.kind === "image" ? next.urls.original : next.urls.poster);
+            if (warm) new Image().src = absolute(warm);
+          },
+          clear,
+        );
       }
     }, PREFETCH_DELAY_MS);
-    return () => clearTimeout(timer);
-  }, [rpc, stableSource, item?.id, siblings, index]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [rpc, stableSource, item?.id, siblings, index, inline, stepped]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Pick up a sprite or faststart copy that finishes after the first response.
+  const pollStatus = useCallback(async () => {
+    if (!item || !stableSource) return null;
+    const id = item.id;
+    const key = cacheKey(stableSource, path);
+    try {
+      const { item: next } = await rpc.call("status", { id });
+      remember(key, next);
+      setItem((current) => (current?.id === id ? next : current));
+      return next;
+    } catch {
+      return null;
+    }
+  }, [rpc, stableSource, item, path]);
+
+  // Pick up a sprite, faststart, non-native preview or compat copy that finishes after the first response.
   useEffect(() => {
     if (!item?.pending || !stableSource) return;
     let polls = 0;
     const id = item.id;
     const key = cacheKey(stableSource, path);
+    const stopPending = () => {
+      clearInterval(timer);
+      // Clear local `pending` when polling hits its limit or errors out so waiting viewers never spin forever.
+      setItem((current) => (current?.id === id && current.pending ? { ...current, pending: false } : current));
+    };
     const timer = setInterval(() => {
-      if (++polls > POLL_LIMIT) return clearInterval(timer);
-      rpc.call("status", { id }).then(({ item: next }) => {
-        remember(key, next);
-        setItem((current) => (current?.id === id ? next : current));
-        if (!next.pending) clearInterval(timer);
-      }, () => clearInterval(timer));
+      if (++polls > POLL_LIMIT) {
+        stopPending();
+        return;
+      }
+      rpc.call("status", { id }).then(
+        ({ item: next }) => {
+          remember(key, next);
+          setItem((current) => (current?.id === id ? next : current));
+          if (!next.pending) clearInterval(timer);
+        },
+        stopPending,
+      );
     }, POLL_MS);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+    };
   }, [rpc, stableSource, item?.id, item?.pending, path]);
 
   const recover = useCallback(async () => {
     if (!item || !stableSource) return false;
-    // Re-resolve: mints a new handle after a reload and picks up a new
-    // version after a 410. Ignore it if the user has moved on meanwhile.
     const run = generation.current;
     itemCache.delete(cacheKey(stableSource, path));
     const next = run === generation.current ? await resolve(path, { force: true }) : null;
     return Boolean(next && (next.id !== item.id || next.version !== item.version));
-  }, [rpc, stableSource, item, path, resolve]);
+  }, [stableSource, item, path, resolve]);
 
   const name = siblings[index]?.path === path ? siblings[index].name : (item?.name ?? path.split("/").pop() ?? path);
-  return { item, error, siblings, index, listed, name, go, goTo, recover };
+  return { item, error, siblings, index, listed, name, go, goTo, pollStatus, recover };
 }
 
 /** Copy pixels to the clipboard as PNG. Pass a promise so Safari keeps the user gesture. */

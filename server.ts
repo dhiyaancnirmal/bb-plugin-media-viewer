@@ -1,183 +1,43 @@
 // bb-plugin-media-viewer backend.
 //
 // - RPCs turn a file BB is opening (or a `::media` directive's file) into an
-//   opaque media handle with metadata and per-variant URLs, without waiting
-//   on a folder listing or a slow remote machine.
-// - GET/HEAD `/media?id=&variant=&v=` streams those variants. It accepts only
-//   server-issued handles, never paths, and a versioned URL only ever serves
-//   bytes of that version.
-// - Remote files are cached on this server (raw copy, preview, poster,
-//   faststart remux, sprite, compat transcode) so repeat views and seeks are
-//   local disk reads.
+//   opaque media handle with metadata and per-variant URLs, bounded under 1s
+//   without waiting on a folder listing or a slow/disconnected remote machine.
+// - GET/HEAD `/media?id=&variant=&v=` streams those variants using only
+//   server-issued handles, verifies magic bytes against MIME spoofing, and
+//   pins versioned URLs to exact versions.
+// - Remote files and derived variants live in a bounded SQLite-indexed LRU disk cache.
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { Readable, Transform } from "node:stream";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { CACHE_MIGRATIONS, MediaCache, Semaphore, type CacheEntry } from "./cache.ts";
-import { hostContract, type HostContract } from "./host-contract.ts";
-import { extensionOf, imageDimensions, isBrowserNativeImage, isMp4Family, mediaKind, mimeType, VARIANTS, wantsPreview, type MediaKind, type Variant } from "./media.ts";
-import { inspectMp4 } from "./mp4.ts";
-import { noneMatch, planResponse } from "./range.ts";
-import {
-  confine,
-  detectTools,
-  extractPoster,
-  imageSize,
-  makeImagePreview,
-  makeSprite,
-  MAX_CONVERSIONS,
-  OUTSIDE_ROOT,
-  probeVideo,
-  remuxFaststart,
-  SPRITE_COUNT,
-  SPRITE_THUMB_WIDTH,
-  transcodeCompat,
-  type Tools,
-} from "./transcode.ts";
+import { CACHE_MIGRATIONS, MediaCache, QueueBusyError, Semaphore, type CacheEntry } from "./cache.ts";
+import { hostContract, MAX_PREVIEW_BASE64_CHARS, MAX_PREVIEW_BYTES, type HostContract } from "./host-contract.ts";
+import { extensionOf, imageDimensions, isBrowserNativeImage, isMp4Family, mediaKind, mimeType, needsConversion, VARIANTS, wantsPreview, type MediaKind, type Variant } from "./media.ts";
+import { ifRangeMatches, noneMatch, planResponse } from "./range.ts";
+import { fetchWithHeaderTimeout, fileStream, guardStream, HostHealth, isLinkDownError, parseContentLength, peekStreamHead, plain, raceBudget, setBounded, TIMED_OUT, TtlCache, withTimeout } from "./resilience.ts";
+import { rpcContract, type MediaItem, type MediaSource, type SiblingStub, type Target } from "./rpc-contract.ts";
+import { absolutePath, assertLoopbackUrl, confine, inspectFdMp4, isDangerousPayload, isMissingError, isSafeFileName, isSafePreviewMime, isTransientReadError, openRegularFile, OUTSIDE_ROOT, readFdHead, relativePath, resolveSafeMime, safeDerivedMime, SNIFF_BYTES, SVG_SNIFF_BYTES, VERSION_PATTERN, versionOf } from "./security.ts";
+import { detectTools, extractPoster, imageSize, makeImagePreview, makeSprite, MAX_CONVERSIONS, probeVideo, remuxFaststart, SPRITE_COUNT, SPRITE_THUMB_WIDTH, transcodeCompat, type Tools } from "./transcode.ts";
+
+export { absolutePath, relativePath, rpcContract, type MediaItem, type MediaSource, type SiblingStub, type Target };
 
 // ---------------------------------------------------------------------------
-// RPC contract (the app imports these types)
-
-const sourceSchema = z
-  .object({
-    kind: z.enum(["host", "thread-storage", "workspace"]),
-    threadId: z.string().min(1).nullable(),
-    environmentId: z.string().min(1).nullable(),
-    projectId: z.string().min(1).nullable(),
-    hostId: z.string().min(1).nullable(),
-  })
-  .strict();
-export type MediaSource = z.infer<typeof sourceSchema>;
-
-const targetSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("workspace"), environmentId: z.string(), path: z.string() }).strict(),
-  z.object({ kind: z.literal("host"), hostId: z.string(), path: z.string() }).strict(),
-  z.object({ kind: z.literal("thread-storage"), threadId: z.string(), path: z.string() }).strict(),
-]);
-export type Target = z.infer<typeof targetSchema>;
-
-const kindSchema = z.enum(["image", "video", "audio"]);
-const nullableUrl = z.string().nullable();
-
-const itemSchema = z
-  .object({
-    id: z.string(),
-    name: z.string(),
-    kind: kindSchema,
-    version: z.string().nullable(),
-    sizeBytes: z.number().nullable(),
-    width: z.number().nullable(),
-    height: z.number().nullable(),
-    durationSec: z.number().nullable(),
-    fps: z.number().nullable(),
-    codec: z.string().nullable(),
-    moovAtEnd: z.boolean().nullable(),
-    hostLabel: z.string().nullable(),
-    isLocalHost: z.boolean(),
-    cacheState: z.enum(["hit", "warming", "pass-through"]),
-    urls: z
-      .object({
-        original: z.string(),
-        preview: nullableUrl,
-        faststart: nullableUrl,
-        poster: nullableUrl,
-        sprite: nullableUrl,
-        compat: nullableUrl,
-        /** BB's own file route: the fallback if the plugin route fails. */
-        direct: z.string(),
-      })
-      .strict(),
-    previewMaxDim: z.number().nullable(),
-    spriteMeta: z.object({ cols: z.number(), count: z.number(), thumbWidth: z.number(), thumbHeight: z.number() }).strict().nullable(),
-    /** Work still running that may change this item (metadata, faststart, sprite). */
-    pending: z.boolean(),
-    target: targetSchema.nullable(),
-  })
-  .strict();
-export type MediaItem = z.infer<typeof itemSchema>;
-
-const siblingSchema = z
-  .object({
-    /** Null outside the window around the opened file; resolve by `path`. */
-    id: z.string().nullable(),
-    name: z.string(),
-    kind: kindSchema,
-    /** Source-relative path to pass back to `resolvePrimary`. */
-    path: z.string(),
-    target: targetSchema.nullable(),
-    previewUrl: nullableUrl,
-    originalUrl: nullableUrl,
-  })
-  .strict();
-export type SiblingStub = z.infer<typeof siblingSchema>;
-
-const fileInput = z.object({ source: sourceSchema, path: z.string().min(1).max(4096) }).strict();
-const idSchema = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
-
-export const rpcContract = defineRpcContract({
-  resolvePrimary: { input: fileInput, output: z.object({ item: itemSchema }).strict() },
-  listSiblings: {
-    input: fileInput,
-    output: z.object({ items: z.array(siblingSchema), index: z.number().int().nonnegative() }).strict(),
-  },
-  prefetch: { input: z.object({ ids: z.array(idSchema).max(2) }).strict(), output: z.object({ queued: z.number().int() }).strict() },
-  status: { input: z.object({ id: idSchema }).strict(), output: z.object({ item: itemSchema }).strict() },
-  cacheStats: {
-    input: z.object({}).strict(),
-    output: z
-      .object({ entries: z.number(), bytes: z.number(), hits: z.number(), misses: z.number(), maxBytes: z.number(), backgroundJobs: z.number() })
-      .strict(),
-  },
-  clearCache: { input: z.object({}).strict(), output: z.object({ entries: z.number(), bytes: z.number() }).strict() },
-});
-
-// ---------------------------------------------------------------------------
-// Path confinement
-
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f]/;
-
-/** A source-relative path with forward slashes and no way out of its root. */
-export function relativePath(file: string): string {
-  if (CONTROL.test(file)) throw new Error("Path contains control characters.");
-  const posix = file.replace(/\\/g, "/");
-  if (posix.startsWith("/") || /^[a-zA-Z]:/.test(posix)) throw new Error(`Expected a relative path, got ${file}`);
-  if (posix.split("/").includes("..")) throw new Error(`Path must not contain "..": ${file}`);
-  const normal = path.posix.normalize(posix);
-  if (normal === "." || normal.startsWith("../") || normal.startsWith("/")) throw new Error(`Path escapes its folder: ${file}`);
-  return normal;
-}
-
-export function absolutePath(file: string): string {
-  if (CONTROL.test(file)) throw new Error("Path contains control characters.");
-  if (!path.posix.isAbsolute(file)) throw new Error(`Expected an absolute path, got ${file}`);
-  if (file.split("/").includes("..")) throw new Error(`Path must not contain "..": ${file}`);
-  return path.posix.normalize(file);
-}
-
-const encodeSegments = (file: string) => file.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+// Types & budgets
 
 type Location = {
-  /** Machine holding the file, when known. */
   hostId: string | null;
-  /** Folder that holds the file on `hostId`, when siblings can be listed. */
   folder: string | null;
-  /** Workspace or storage root the file must stay inside (symlinks resolved), or null for host paths. */
   root: string | null;
-  /** Everything needed to address one file name in the same folder. */
   sibling: (name: string) => { upstreamUrl: string; target: Target | null; absPath: string | null; path: string };
 };
 
-// ---------------------------------------------------------------------------
-// Media handles
-
 type Handle = {
   id: string;
-  /** Stable identity of the underlying file: `${hostId}:${absPath}` or BB's URL. */
   identity: string;
   name: string;
   kind: MediaKind;
@@ -187,12 +47,12 @@ type Handle = {
   upstreamUrl: string;
   target: Target | null;
   isLocal: boolean;
-  /** The file resolved outside its root: refuse everything. */
   blocked: boolean;
+  spoofed: boolean;
+  missingUntil: number;
   version: string | null;
   sizeBytes: number | null;
   verifiedAt: number;
-  /** The in-flight refresh, shared by every caller that needs fresh metadata. */
   refreshing: Promise<void> | null;
   width: number | null;
   height: number | null;
@@ -200,98 +60,48 @@ type Handle = {
   fps: number | null;
   codec: string | null;
   moovAtEnd: boolean | null;
-  /** Version whose ffprobe metadata is loaded (or loading). */
   probedVersion: string | null;
+  failedVariants: Set<Variant>;
+  previewAttemptedVersion: string | null;
+  posterAttemptedVersion: string | null;
 };
 
 const MAX_HANDLES = 4096;
+const MAX_LISTINGS = 256;
+const MAX_LOCATIONS = 512;
+const MAX_CONVERSION_QUEUE = 24;
+const MAX_BACKGROUND_QUEUE = 32;
 const SIBLING_WINDOW = 120;
 const FRESH_TTL_MS = 2_000;
-const DIRECTORY_TTL_MS = 5_000;
-const HOST_CALL_TIMEOUT_MS = 6_000;
-/** How long resolvePrimary waits for a remote machine before answering with what it has. */
-const REMOTE_BUDGET_MS: Record<MediaKind, number> = { image: 700, video: 300, audio: 300 };
-const LOCAL_FASTSTART_WAIT_MS = 400;
+const MISSING_TTL_MS = 5_000;
+const DIRECTORY_TTL_MS = 10_000;
+const DIRECTORY_FAIL_TTL_MS = 8_000;
+const LOCATION_TTL_MS = 60_000;
+const HOST_LABELS_TTL_MS = 60_000;
+const HOST_COOLDOWN_MS = 15_000;
+const WORKER_FAIL_THRESHOLD = 3;
+const INGEST_FAIL_TTL_MS = 30_000;
+const SDK_CALL_TIMEOUT_MS = 900;
+const DIRECTORY_TIMEOUT_MS = 850;
+const HOST_CALL_TIMEOUT_MS = 4_000;
+const REMOTE_BUDGET_MS: Record<MediaKind, number> = { image: 650, video: 300, audio: 300 };
+const IMAGE_SIZE_WAIT_MS = 300;
+const PROBE_WAIT_MS = 300;
+const LOCAL_FASTSTART_WAIT_MS = 350;
 const LOCAL_FASTSTART_MAX_BYTES = 50 * 1024 * 1024;
-const PROBE_WAIT_MS = 400;
-const INGEST_IDLE_MS = 30_000;
+const VARIANT_WAIT_MS = 850;
+const PROXY_HEADER_TIMEOUT_MS = 4_000;
+const INGEST_HEADER_TIMEOUT_MS = 5_000;
+const INGEST_IDLE_MS = 15_000;
+const INGEST_TOTAL_TIMEOUT_MS = 120_000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
-const VERSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const BUSY = Symbol("BUSY");
+type VariantResult = CacheEntry | typeof BUSY | null;
+const isAbortError = (error: unknown) => (error as { name?: unknown } | null)?.name === "AbortError";
 
-const versionOf = (stat: { mtimeMs: number; size: number }) => `${Math.floor(stat.mtimeMs)}-${stat.size}`;
+const encodeSegments = (file: string) => file.split("/").filter(Boolean).map(encodeURIComponent).join("/");
 const etagOf = (version: string, variant: Variant) => `"${variant === "original" ? "" : `${variant}-`}${version}"`;
-
-function plain(status: number, message: string): Response {
-  return new Response(message, {
-    status,
-    headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" },
-  });
-}
-
-/** The URL's version is gone: the app re-resolves and gets the current one. */
 const changed = () => plain(410, "This file changed since it was opened.");
-
-/** Resolve within `ms`, or resolve null and let the work keep running. */
-function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([promise, new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), ms)))]).finally(() => clearTimeout(timer));
-}
-
-/**
- * A byte range of an already-open file as a web stream. Pull-driven with
- * large chunks (Readable.toWeb is ~10x slower); the descriptor closes when the
- * stream ends or the client goes away.
- */
-function fileStream(handle: fsp.FileHandle, range: { start: number; end: number }, signal: AbortSignal): ReadableStream<Uint8Array> {
-  const CHUNK = 256 * 1024;
-  const stream = handle.createReadStream({ start: range.start, end: range.end, highWaterMark: CHUNK, autoClose: true });
-  const abort = () => stream.destroy();
-  return new ReadableStream<Uint8Array>(
-    {
-      start(controller) {
-        stream.on("data", (chunk) => {
-          const bytes = chunk as Buffer;
-          controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-          if ((controller.desiredSize ?? 1) <= 0) stream.pause();
-        });
-        stream.once("end", () => controller.close());
-        stream.once("error", (error) => controller.error(error));
-        stream.once("close", () => signal.removeEventListener("abort", abort));
-        if (signal.aborted) abort();
-        else signal.addEventListener("abort", abort, { once: true });
-      },
-      pull() {
-        stream.resume();
-      },
-      cancel() {
-        stream.destroy();
-      },
-    },
-    { highWaterMark: 4 * CHUNK, size: (chunk) => chunk.byteLength },
-  );
-}
-
-/** Pass bytes through, failing on a stall or on more bytes than expected. */
-function guard(expected: number, onStall: () => void): Transform {
-  let seen = 0;
-  let timer = setTimeout(onStall, INGEST_IDLE_MS);
-  return new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      clearTimeout(timer);
-      timer = setTimeout(onStall, INGEST_IDLE_MS);
-      seen += chunk.length;
-      callback(seen > expected ? new Error(`more than the expected ${expected} bytes`) : null, chunk);
-    },
-    flush(callback) {
-      clearTimeout(timer);
-      callback();
-    },
-    destroy(error, callback) {
-      clearTimeout(timer);
-      callback(error);
-    },
-  });
-}
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -344,21 +154,22 @@ export default async function plugin(bb: BbPluginApi) {
 
   const db = bb.storage.database();
   bb.storage.migrate(db, CACHE_MIGRATIONS);
-  const cacheDir = path.join(bb.storage.experimental_directory(), "cache");
   const cache = new MediaCache({
     db,
-    dir: cacheDir,
+    dir: path.join(bb.storage.experimental_directory(), "cache"),
     maxBytes: () => config.cacheMaxMb * 1024 * 1024,
     ttlMs: () => config.cacheTtlHours * 3600 * 1000,
   });
   const scratchDir = path.join(bb.storage.experimental_directory(), "scratch");
-  /** Raw copies, faststart remuxes and sprites: never more than two at once. */
   const background = new Semaphore(2);
-  /** Previews and posters, on this server or requested from a host worker. */
   const conversions = new Semaphore(MAX_CONVERSIONS);
   const compatQueue = new Semaphore(1);
+  const health = new HostHealth(HOST_COOLDOWN_MS, WORKER_FAIL_THRESHOLD);
   const disposed = new AbortController();
-  bb.onDispose(() => disposed.abort());
+  bb.onDispose(() => {
+    disposed.abort();
+    cache.flush();
+  });
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
   let toolsPromise: Promise<Tools> | null = null;
@@ -366,7 +177,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   let primaryHost: Promise<string | null> | null = null;
   const primaryHostId = () =>
-    (primaryHost ??= bb.sdk.system.config().then(
+    (primaryHost ??= withTimeout(bb.sdk.system.config(), SDK_CALL_TIMEOUT_MS, "system.config").then(
       (system) => system.primaryHostId,
       (error: unknown) => {
         primaryHost = null;
@@ -375,33 +186,52 @@ export default async function plugin(bb: BbPluginApi) {
     ));
 
   const hostLabels = new Map<string, string>();
+  let hostLabelsAt = 0;
+  let hostLabelsInFlight: Promise<void> | null = null;
   async function hostLabel(hostId: string | null): Promise<string | null> {
     if (!hostId) return null;
-    if (!hostLabels.size) {
-      try {
-        for (const entry of await bb.sdk.hosts.list()) hostLabels.set(entry.id, entry.name);
-      } catch {
-        // Labels are cosmetic.
-      }
+    if (!hostLabels.size || (!hostLabels.has(hostId) && Date.now() - hostLabelsAt > HOST_LABELS_TTL_MS)) {
+      hostLabelsInFlight ??= withTimeout(bb.sdk.hosts.list(), SDK_CALL_TIMEOUT_MS, "hosts.list")
+        .then((entries) => {
+          hostLabels.clear();
+          for (const entry of entries) hostLabels.set(entry.id, entry.name);
+          hostLabelsAt = Date.now();
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          hostLabelsInFlight = null;
+        });
+      await hostLabelsInFlight;
     }
     return hostLabels.get(hostId) ?? null;
   }
 
-  // -- Locations -------------------------------------------------------------
+  // -- Locations (bounded TTL cache over SDK metadata calls) -----------------
 
-  async function threadEnvironment(threadId: string) {
-    const thread = await bb.sdk.threads.get({ threadId, include: "environment" });
-    const environment = "environment" in thread ? thread.environment : null;
-    if (!environment) throw new Error("This thread has no environment.");
-    return environment;
-  }
+  const storageCache = new TtlCache<{ hostId: string; storageRootPath: string }>(LOCATION_TTL_MS, MAX_LOCATIONS, SDK_CALL_TIMEOUT_MS);
+  const envCache = new TtlCache<{ id: string; hostId: string; path: string | null }>(LOCATION_TTL_MS, MAX_LOCATIONS, SDK_CALL_TIMEOUT_MS);
+  const threadEnvCache = new TtlCache<string>(LOCATION_TTL_MS, MAX_LOCATIONS, SDK_CALL_TIMEOUT_MS);
+
+  const storageLocation = (threadId: string) => storageCache.get(threadId, "threads.storageLocation", () => bb.sdk.threads.storageLocation({ threadId }));
+  const environmentInfo = (environmentId: string) =>
+    envCache.get(environmentId, "environments.get", async () => {
+      const env = await bb.sdk.environments.get({ environmentId });
+      return { id: environmentId, hostId: env.hostId, path: env.path ?? null };
+    });
+  const threadEnvironmentId = (threadId: string) =>
+    threadEnvCache.get(threadId, "threads.get", async () => {
+      const thread = await bb.sdk.threads.get({ threadId, include: "environment" });
+      const environment = "environment" in thread ? thread.environment : null;
+      if (!environment) throw new Error("This thread has no environment.");
+      return environment.id;
+    });
 
   async function locate(source: MediaSource, file: string): Promise<Location> {
     if (source.kind === "thread-storage") {
       if (!source.threadId) throw new Error("A thread-storage file needs its thread.");
       const threadId = source.threadId;
       const relative = relativePath(file);
-      const storage = await bb.sdk.threads.storageLocation({ threadId });
+      const storage = await storageLocation(threadId);
       const dir = path.posix.dirname(relative);
       const folder = path.posix.join(storage.storageRootPath, dir);
       return {
@@ -424,18 +254,17 @@ export default async function plugin(bb: BbPluginApi) {
       const dir = path.posix.dirname(relative);
       const join = (name: string) => (dir === "." ? name : `${dir}/${name}`);
       let environmentId = source.environmentId;
-      if (!environmentId && !source.projectId && source.threadId) environmentId = (await threadEnvironment(source.threadId)).id;
+      if (!environmentId && !source.projectId && source.threadId) environmentId = await threadEnvironmentId(source.threadId);
       if (environmentId) {
-        const environment = await bb.sdk.environments.get({ environmentId });
-        const id = environmentId;
+        const environment = await environmentInfo(environmentId);
         const folder = environment.path ? path.posix.join(environment.path, dir) : null;
         return {
           hostId: environment.hostId,
           folder,
-          root: environment.path ?? null,
+          root: environment.path,
           sibling: (name) => ({
-            upstreamUrl: `/api/v1/environments/${encodeURIComponent(id)}/files/${encodeSegments(join(name))}`,
-            target: { kind: "workspace", environmentId: id, path: join(name) },
+            upstreamUrl: `/api/v1/environments/${encodeURIComponent(environment.id)}/files/${encodeSegments(join(name))}`,
+            target: { kind: "workspace", environmentId: environment.id, path: join(name) },
             absPath: folder ? path.posix.join(folder, name) : null,
             path: join(name),
           }),
@@ -454,9 +283,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const absolute = absolutePath(file);
     let hostId = source.hostId;
-    if (!hostId && source.environmentId) hostId = (await bb.sdk.environments.get({ environmentId: source.environmentId })).hostId;
-    if (!hostId && source.threadId) hostId = (await bb.sdk.threads.storageLocation({ threadId: source.threadId })).hostId;
-    if (!hostId) hostId = await primaryHostId();
+    if (!hostId && source.environmentId) hostId = (await environmentInfo(source.environmentId)).hostId;
+    if (!hostId && source.threadId) hostId = (await storageLocation(source.threadId)).hostId;
+    hostId ??= await primaryHostId();
     if (!hostId) throw new Error("Could not tell which machine holds this file.");
     const owner = hostId;
     const dir = path.posix.dirname(absolute);
@@ -476,7 +305,7 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  // -- Handle registry (bounded LRU; serving a handle refreshes it) ----------
+  // -- Handle registry (bounded LRU, isolated by confinement root) -----------
 
   const handles = new Map<string, Handle>();
   const byIdentity = new Map<string, string>();
@@ -491,7 +320,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   function register(location: Location, name: string, kind: MediaKind, primary: string | null): Handle {
     const entry = location.sibling(name);
-    const identity = location.hostId && entry.absPath ? `${location.hostId}:${entry.absPath}` : `url:${entry.upstreamUrl}`;
+    const identity = location.hostId && entry.absPath ? `${location.hostId}|${location.root ?? "*"}|${entry.absPath}` : `url:${entry.upstreamUrl}`;
     const existing = byIdentity.get(identity);
     const known = existing ? getHandle(existing) : null;
     if (known) {
@@ -510,6 +339,8 @@ export default async function plugin(bb: BbPluginApi) {
       target: entry.target,
       isLocal: Boolean(entry.absPath && location.hostId && location.hostId === primary),
       blocked: false,
+      spoofed: false,
+      missingUntil: 0,
       version: null,
       sizeBytes: null,
       verifiedAt: 0,
@@ -521,6 +352,9 @@ export default async function plugin(bb: BbPluginApi) {
       codec: null,
       moovAtEnd: null,
       probedVersion: null,
+      failedVariants: new Set(),
+      previewAttemptedVersion: null,
+      posterAttemptedVersion: null,
     };
     handles.set(handle.id, handle);
     byIdentity.set(identity, handle.id);
@@ -532,15 +366,16 @@ export default async function plugin(bb: BbPluginApi) {
     return handle;
   }
 
-  // -- Cache keys and URLs ---------------------------------------------------
+  // -- Cache keys, state & host worker calls ---------------------------------
 
   const keyFor = (variant: Variant, handle: Handle) =>
     variant === "preview" ? `preview|${config.previewMaxDim}|${config.previewQuality}|${handle.identity}` : `${variant}|${handle.identity}`;
-
-  const cached = (variant: Variant, handle: Handle): CacheEntry | null =>
-    handle.version ? cache.get(keyFor(variant, handle), handle.version) : null;
-
+  const cached = (variant: Variant, handle: Handle): CacheEntry | null => (handle.version ? cache.get(keyFor(variant, handle), handle.version) : null);
   const has = (variant: Variant, handle: Handle) => Boolean(handle.version && cache.has(keyFor(variant, handle), handle.version));
+  const isMissing = (handle: Handle) => handle.missingUntil > Date.now();
+  const remoteReady = (handle: Handle) => !handle.isLocal && Boolean(handle.hostId && handle.absPath) && config.hostWorkerEnabled && !health.isWorkerOpen(handle.hostId);
+  const withinIngestLimit = (handle: Handle) => handle.sizeBytes !== null && handle.sizeBytes <= config.maxIngestMb * 1024 * 1024 && cache.admits(handle.sizeBytes);
+  const hasLocalSource = (handle: Handle) => handle.isLocal || has("original", handle);
 
   function mediaUrl(handle: Handle, variant: Variant): string {
     const query = new URLSearchParams({ id: handle.id, variant });
@@ -548,12 +383,6 @@ export default async function plugin(bb: BbPluginApi) {
     return `/api/v1/plugins/${encodeURIComponent(bb.pluginId)}/http/media?${query}`;
   }
 
-  const remoteReady = (handle: Handle) => !handle.isLocal && Boolean(handle.hostId && handle.absPath) && config.hostWorkerEnabled;
-  /** Copies must fit both the ingest limit and a share of the cache, or they would flush it. */
-  const withinIngestLimit = (handle: Handle) =>
-    handle.sizeBytes !== null && handle.sizeBytes <= config.maxIngestMb * 1024 * 1024 && cache.admits(handle.sizeBytes);
-
-  /** The real local path, after checking it has not escaped its root through a symlink. */
   async function confinedLocal(handle: Handle): Promise<string> {
     try {
       return await confine(handle.absPath!, handle.root);
@@ -563,28 +392,29 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  /** A path on this server holding the file's exact bytes, if there is one. */
-  async function localSource(handle: Handle): Promise<string | null> {
-    if (handle.isLocal) return confinedLocal(handle).catch(() => null);
-    return cached("original", handle)?.path ?? null;
-  }
-  const hasLocalSource = (handle: Handle) => handle.isLocal || has("original", handle);
-
-  // -- Host worker calls -----------------------------------------------------
+  const localSource = async (handle: Handle): Promise<string | null> =>
+    handle.isLocal ? confinedLocal(handle).catch(() => null) : (cached("original", handle)?.path ?? null);
 
   async function callHost<M extends keyof HostContract & string>(
     method: M,
     input: z.input<HostContract[M]["input"]>,
     handle: Handle,
   ): Promise<z.output<HostContract[M]["output"]> | null> {
+    if (health.isWorkerOpen(handle.hostId)) return null;
+    const startedAt = Date.now();
     try {
-      return (await host.call(method, input, {
+      const result = (await host.call(method, input, {
         hostId: handle.hostId!,
         timeoutMs: HOST_CALL_TIMEOUT_MS,
         signal: AbortSignal.any([AbortSignal.timeout(HOST_CALL_TIMEOUT_MS), disposed.signal]),
       })) as z.output<HostContract[M]["output"]>;
+      health.markWorkerSuccess(handle.hostId);
+      handle.missingUntil = 0;
+      return result;
     } catch (error) {
       if (String(error).includes(OUTSIDE_ROOT)) handle.blocked = true;
+      else if (isMissingError(error)) handle.missingUntil = Date.now() + MISSING_TTL_MS;
+      else if (!disposed.signal.aborted) health.markWorkerFailure(handle.hostId, error, startedAt);
       bb.log.debug(`host worker ${method} on ${handle.hostId} failed, falling back: ${String(error)}`);
       return null;
     }
@@ -593,19 +423,31 @@ export default async function plugin(bb: BbPluginApi) {
   function applyStat(handle: Handle, stat: { version: string; sizeBytes: number }) {
     if (handle.version !== stat.version) {
       handle.width = handle.height = handle.durationSec = handle.fps = null;
-      handle.codec = null;
-      handle.moovAtEnd = null;
-      handle.probedVersion = null;
+      handle.codec = handle.moovAtEnd = handle.probedVersion = null;
+      handle.spoofed = false;
+      handle.failedVariants.clear();
+      handle.previewAttemptedVersion = handle.posterAttemptedVersion = null;
     }
+    handle.missingUntil = 0;
     handle.version = stat.version;
     handle.sizeBytes = stat.sizeBytes;
     handle.verifiedAt = Date.now();
   }
 
-  async function storeBase64(variant: Variant, handle: Handle, data: { base64: string; mime: string } | null) {
+  async function storeBase64(variant: "preview" | "poster", handle: Handle, data: { base64: string; mime: string } | null) {
     if (!data || !handle.version) return;
+    if (!isSafePreviewMime(data.mime) || data.base64.length > MAX_PREVIEW_BASE64_CHARS) {
+      bb.log.warn(`rejected unsafe or oversized ${variant} payload for ${handle.name}`);
+      return;
+    }
+    const bytes = Buffer.from(data.base64, "base64");
+    if (bytes.length === 0 || bytes.length > MAX_PREVIEW_BYTES || isDangerousPayload(bytes)) {
+      bb.log.warn(`rejected invalid ${variant} payload for ${handle.name}`);
+      return;
+    }
+    const extension = data.mime === "image/png" ? "png" : data.mime === "image/webp" ? "webp" : "jpg";
     await cache
-      .putBuffer(keyFor(variant, handle), { mime: data.mime, version: handle.version, extension: "jpg" }, Buffer.from(data.base64, "base64"))
+      .putBuffer(keyFor(variant, handle), { mime: data.mime, version: handle.version, extension }, bytes)
       .catch((error: unknown) => bb.log.warn(`could not cache ${variant}: ${String(error)}`));
   }
 
@@ -613,26 +455,30 @@ export default async function plugin(bb: BbPluginApi) {
 
   const probes = new Map<string, Promise<void>>();
 
-  /** ffprobe + moov check for a local copy, once per version. */
   function probeLocal(handle: Handle, file: string): Promise<void> {
     const version = handle.version;
-    if (!version) return Promise.resolve();
+    if (!version || handle.spoofed) return Promise.resolve();
     const key = `${handle.identity}|${version}`;
     if (handle.probedVersion === version) return probes.get(key) ?? Promise.resolve();
     handle.probedVersion = version;
     const work = (async () => {
-      if (isMp4Family(handle.name) && handle.sizeBytes !== null) {
-        const fd = await fsp.open(file, "r");
-        try {
-          const layout = await inspectMp4(async (offset, length) => {
-            const buffer = Buffer.alloc(length);
-            const { bytesRead } = await fd.read(buffer, 0, length, offset);
-            return buffer.subarray(0, bytesRead);
-          }, handle.sizeBytes);
-          if (layout.isMp4 && handle.version === version) handle.moovAtEnd = layout.moovAtEnd;
-        } finally {
-          await fd.close();
+      const { fd, stat } = await openRegularFile(file);
+      try {
+        if (stat.size > 0) {
+          const head = await readFdHead(fd, Math.min(stat.size, SNIFF_BYTES)).catch((error: unknown) =>
+            isTransientReadError(error) ? null : Promise.reject(error),
+          );
+          if (head && !resolveSafeMime(head, handle.name).ok) {
+            if (handle.version === version) handle.spoofed = true;
+            return;
+          }
         }
+        if (isMp4Family(handle.name) && handle.sizeBytes !== null) {
+          const layout = await inspectFdMp4(fd, handle.sizeBytes).catch((error: unknown) => (isTransientReadError(error) ? null : Promise.reject(error)));
+          if (layout?.isMp4 && handle.version === version) handle.moovAtEnd = layout.moovAtEnd;
+        }
+      } finally {
+        await fd.close().catch(() => undefined);
       }
       if ((await tools()).ffprobe) {
         const probe = await probeVideo(file, { signal: disposed.signal });
@@ -646,19 +492,15 @@ export default async function plugin(bb: BbPluginApi) {
       }
     })()
       .catch((error: unknown) => bb.log.debug(`probe failed for ${handle.name}: ${String(error)}`))
-      .finally(() => setTimeout(() => probes.delete(key), 60_000).unref?.());
+      .finally(() => probes.delete(key));
     probes.set(key, work);
     return work;
   }
 
-  /**
-   * Bring a handle's version and metadata up to date. Concurrent callers share
-   * one run, so a preview or poster request joins the refresh resolvePrimary
-   * started instead of asking the remote machine again.
-   */
   function refresh(handle: Handle, options: { force?: boolean } = {}): Promise<void> {
     if (handle.refreshing) return handle.refreshing;
     if (!options.force && handle.version && Date.now() - handle.verifiedAt < FRESH_TTL_MS) return Promise.resolve();
+    if (!options.force && !handle.isLocal && isMissing(handle)) return Promise.resolve();
     const run = (handle.isLocal && handle.absPath ? refreshLocal(handle) : refreshRemote(handle)).finally(() => {
       handle.refreshing = null;
     });
@@ -670,37 +512,55 @@ export default async function plugin(bb: BbPluginApi) {
     const real = await confinedLocal(handle).catch((error: unknown) => {
       throw new Error(handle.blocked ? `${handle.name} links outside its folder.` : `${handle.name} was not found. It may have been moved or deleted.`, { cause: error });
     });
-    const stat = await fsp.stat(real);
-    if (!stat.isFile()) throw new Error(`${handle.name} is not a file.`);
-    applyStat(handle, { version: versionOf(stat), sizeBytes: stat.size });
-    if (handle.kind === "image" && handle.width === null) {
-      const fd = await fsp.open(real, "r");
-      let size: { width: number; height: number } | null;
-      try {
-        const buffer = Buffer.alloc(64 * 1024);
-        const { bytesRead } = await fd.read(buffer, 0, buffer.length, 0);
-        size = imageDimensions(buffer.subarray(0, bytesRead));
-      } finally {
-        await fd.close();
+    const { fd, stat } = await openRegularFile(real).catch((error: unknown) => {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "ENOTFILE" || code === "ENXIO") throw new Error(`${handle.name} is not a file.`, { cause: error });
+      if (code === "ELOOP") {
+        handle.blocked = true;
+        throw new Error(`${handle.name} links outside its folder.`, { cause: error });
       }
-      size ??= await imageSize(real, await tools(), disposed.signal);
+      throw new Error(`${handle.name} was not found. It may have been moved or deleted.`, { cause: error });
+    });
+    let head: Uint8Array | null = null;
+    try {
+      applyStat(handle, { version: versionOf(stat), sizeBytes: stat.size });
+      head = await readFdHead(fd, handle.kind === "image" ? 64 * 1024 : SNIFF_BYTES).catch((error: unknown) =>
+        isTransientReadError(error) ? null : Promise.reject(error),
+      );
+    } finally {
+      await fd.close().catch(() => undefined);
+    }
+    if (head && !resolveSafeMime(head, handle.name).ok) {
+      handle.spoofed = true;
+      return;
+    }
+    if (handle.kind === "image" && handle.width === null) {
+      let size = head ? imageDimensions(head) : null;
+      if (!size) {
+        const probed = await raceBudget(imageSize(real, await tools(), disposed.signal), IMAGE_SIZE_WAIT_MS);
+        size = probed === TIMED_OUT ? null : probed;
+      }
       handle.width = size?.width ?? null;
       handle.height = size?.height ?? null;
     }
-    if (handle.kind === "video") await within(probeLocal(handle, real), PROBE_WAIT_MS);
+    if (handle.kind === "video") await raceBudget(probeLocal(handle, real), PROBE_WAIT_MS);
   }
 
-  /** One host-worker round trip that also carries a new preview or poster when ours is stale. */
   async function refreshRemote(handle: Handle): Promise<void> {
-    if (!remoteReady(handle)) return;
+    if (!remoteReady(handle) || isMissing(handle)) return;
     const base = { path: handle.absPath!, rootDir: handle.root };
     if (handle.kind === "video") {
       const posterVersion = cache.peekVersion(keyFor("poster", handle));
       const knownVersion = handle.width !== null ? handle.version : null;
-      const result = await callHost("probeVideo", { ...base, knownVersion, wantPoster: !posterVersion || posterVersion !== handle.version }, handle);
+      const wantPoster = !posterVersion || posterVersion !== handle.version;
+      const result = await callHost("probeVideo", { ...base, knownVersion, wantPoster }, handle);
       if (!result) return;
       applyStat(handle, result);
       if (result.unchanged) return;
+      if (result.spoofed) {
+        handle.spoofed = true;
+        return;
+      }
       Object.assign(handle, {
         width: result.width,
         height: result.height,
@@ -710,109 +570,154 @@ export default async function plugin(bb: BbPluginApi) {
         moovAtEnd: result.moovAtEnd,
         probedVersion: result.version,
       });
-      await storeBase64("poster", handle, result.poster);
+      if (wantPoster) {
+        handle.posterAttemptedVersion = result.version;
+        if (result.poster) await storeBase64("poster", handle, result.poster);
+        else handle.failedVariants.add("poster");
+      }
       return;
     }
     const previewVersion = cache.peekVersion(keyFor("preview", handle));
     const knownVersion = handle.kind === "audio" || handle.width !== null ? handle.version : null;
-    const result = await callHost(
-      "inspectAndPreview",
-      {
-        ...base,
-        knownVersion,
-        maxDim: config.previewMaxDim,
-        quality: config.previewQuality,
-        wantPreview: handle.kind === "image" && (!previewVersion || previewVersion !== handle.version || knownVersion === null),
-      },
-      handle,
-    );
+    const wantPreview = handle.kind === "image" && (!previewVersion || previewVersion !== handle.version || knownVersion === null);
+    const result = await callHost("inspectAndPreview", { ...base, knownVersion, maxDim: config.previewMaxDim, quality: config.previewQuality, wantPreview }, handle);
     if (!result) return;
     applyStat(handle, result);
     if (result.unchanged) return;
+    if (result.spoofed) {
+      handle.spoofed = true;
+      return;
+    }
     handle.width = result.width ?? result.preview?.width ?? null;
     handle.height = result.height ?? result.preview?.height ?? null;
-    await storeBase64("preview", handle, result.preview);
+    if (wantPreview) {
+      handle.previewAttemptedVersion = result.version;
+      if (result.preview) await storeBase64("preview", handle, result.preview);
+      else handle.failedVariants.add("preview");
+    }
   }
 
   // -- Artifacts -------------------------------------------------------------
 
-  /**
-   * Copy a remote file's exact bytes into the raw cache (deduped, background).
-   * The copy is published only if it still matches the version it started from.
-   */
+  const ingestFailures = new Map<string, number>();
+
   function ingest(handle: Handle): Promise<CacheEntry | null> {
     const version = handle.version;
     const expected = handle.sizeBytes;
-    if (handle.isLocal || !version || expected === null || !withinIngestLimit(handle)) return Promise.resolve(null);
+    if (handle.isLocal || handle.spoofed || !version || expected === null || !withinIngestLimit(handle) || health.isLinkDown(handle.hostId) || isMissing(handle)) {
+      return Promise.resolve(null);
+    }
     const hit = cached("original", handle);
     if (hit) return Promise.resolve(hit);
     const key = keyFor("original", handle);
+    const failKey = `${key}|${version}`;
+    if ((ingestFailures.get(failKey) ?? 0) > Date.now()) return Promise.resolve(null);
     return cache
-      .dedupe(`ingest|${key}|${version}`, () =>
-        background.run(async () => {
-          const stalled = new AbortController();
-          const signal = AbortSignal.any([disposed.signal, stalled.signal]);
-          const response = await fetch(new URL(handle.upstreamUrl, bb.server.loopbackBaseUrl), { signal });
-          if (!response.ok || !response.body) throw new Error(`upstream answered ${response.status}`);
-          const length = Number(response.headers.get("content-length") ?? expected);
-          if (length !== expected) throw new Error(`upstream has ${length} bytes, expected ${expected}`);
-          return cache.put(key, { mime: mimeType(handle.name), version, extension: extensionOf(handle.name) || "bin" }, async (temp) => {
-            await pipeline(
-              Readable.fromWeb(response.body as import("node:stream/web").ReadableStream),
-              guard(expected, () => stalled.abort(new Error("upstream stalled"))),
-              fs.createWriteStream(temp, { mode: 0o600 }),
-              { signal },
-            );
-            const { size } = await fsp.stat(temp);
-            if (size !== expected) throw new Error(`size mismatch: expected ${expected}, got ${size}`);
-            // The file may have been rewritten while it streamed: confirm the version still holds.
-            if (remoteReady(handle)) {
-              const check = await callHost("inspectAndPreview", { path: handle.absPath!, rootDir: handle.root, knownVersion: version, maxDim: 640, quality: 50, wantPreview: false }, handle);
-              if (check && !check.unchanged) throw new Error("the file changed while it was copied");
+      .dedupe(`ingest|${failKey}`, () =>
+        background.run(
+          async () => {
+            const targetUrl = assertLoopbackUrl(handle.upstreamUrl, bb.server.loopbackBaseUrl);
+            const startedAt = Date.now();
+            const stalled = new AbortController();
+            const totalTimer = setTimeout(() => stalled.abort(new Error("ingest exceeded total timeout")), INGEST_TOTAL_TIMEOUT_MS);
+            const signal = AbortSignal.any([disposed.signal, stalled.signal]);
+            try {
+              const response = await fetchWithHeaderTimeout(targetUrl, { redirect: "manual" }, INGEST_HEADER_TIMEOUT_MS, signal);
+              if (!response.ok || !response.body) {
+                await response.body?.cancel().catch(() => undefined);
+                if (response.status === 504) health.markLinkDown(handle.hostId, startedAt);
+                throw new Error(`upstream answered ${response.status}`);
+              }
+              health.markLinkUp(handle.hostId);
+              const length = parseContentLength(response.headers.get("content-length")) ?? expected;
+              if (length !== expected) {
+                await response.body.cancel().catch(() => undefined);
+                throw new Error(`upstream has ${length} bytes, expected ${expected}`);
+              }
+              return await cache.put(key, { mime: mimeType(handle.name), version, extension: extensionOf(handle.name) || "bin" }, async (temp) => {
+                await pipeline(
+                  Readable.fromWeb(response.body as import("node:stream/web").ReadableStream),
+                  guardStream(expected, INGEST_IDLE_MS, () => stalled.abort(new Error("upstream stalled"))),
+                  fs.createWriteStream(temp, { mode: 0o600 }),
+                  { signal },
+                );
+                const { fd: tempFd, stat: tempStat } = await openRegularFile(temp);
+                try {
+                  if (tempStat.size !== expected) throw new Error(`size mismatch: expected ${expected}, got ${tempStat.size}`);
+                  if (tempStat.size > 0) {
+                    const sniffLen = Math.min(tempStat.size, extensionOf(handle.name) === "svg" ? SVG_SNIFF_BYTES : SNIFF_BYTES);
+                    const verdict = resolveSafeMime(await readFdHead(tempFd, sniffLen), handle.name);
+                    if (!verdict.ok) {
+                      if (handle.version === version) handle.spoofed = true;
+                      throw new Error(verdict.reason);
+                    }
+                  }
+                } finally {
+                  await tempFd.close().catch(() => undefined);
+                }
+                if (remoteReady(handle)) {
+                  const check = await callHost(
+                    "inspectAndPreview",
+                    { path: handle.absPath!, rootDir: handle.root, knownVersion: version, maxDim: 640, quality: 50, wantPreview: false },
+                    handle,
+                  );
+                  if (check && !check.unchanged) throw new Error("the file changed while it was copied");
+                }
+              });
+            } finally {
+              clearTimeout(totalTimer);
             }
-          });
-        }),
+          },
+          { signal: disposed.signal, maxQueue: MAX_BACKGROUND_QUEUE },
+        ),
       )
       .then((entry) => {
-        afterLocalCopy(handle);
+        ingestFailures.delete(failKey);
+        if (!handle.spoofed) void afterLocalCopy(handle);
         return entry;
       })
       .catch((error: unknown) => {
-        if (!disposed.signal.aborted) bb.log.warn(`could not cache ${handle.name}: ${String(error)}`);
+        if (!disposed.signal.aborted) {
+          if (!(error instanceof QueueBusyError)) {
+            setBounded(ingestFailures, failKey, Date.now() + INGEST_FAIL_TTL_MS, 256);
+          }
+          bb.log.warn(`could not cache ${handle.name}: ${String(error)}`);
+        }
         return null;
       });
   }
 
-  /** Work that needs the bytes on this server: probe, faststart remux, sprite. */
   async function afterLocalCopy(handle: Handle): Promise<void> {
-    if (handle.kind !== "video") return;
+    if (handle.kind !== "video" || handle.spoofed) return;
     const file = await localSource(handle);
     if (!file) return;
     await probeLocal(handle, file);
-    if (handle.moovAtEnd) void faststart(handle, { background: true });
+    if (handle.moovAtEnd && withinIngestLimit(handle)) void faststart(handle, { background: true });
     void sprite(handle);
   }
 
   function generate(
-    variant: Variant,
+    variant: Exclude<Variant, "original">,
     handle: Handle,
-    options: { extension: string; mime: string; queue: Semaphore },
+    options: { extension: string; mime: string; queue: Semaphore; maxQueue: number; validateOutput?: (size: number) => boolean },
     make: (input: string, output: string) => Promise<boolean>,
-  ): Promise<CacheEntry | null> {
+  ): Promise<VariantResult> {
     const version = handle.version;
-    if (!version) return Promise.resolve(null);
+    if (!version || handle.spoofed || handle.failedVariants.has(variant)) return Promise.resolve(null);
     const hit = cached(variant, handle);
     if (hit) return Promise.resolve(hit);
     const key = keyFor(variant, handle);
-    const task = async () => {
+    const task = async (): Promise<CacheEntry | null> => {
       const input = await localSource(handle);
       if (!input) return null;
       return cache.put(key, { mime: options.mime, version, extension: options.extension }, async (temp) => {
-        // Tools pick output formats from extensions; write a named file, then move it to the temp path.
-        await fsp.mkdir(scratchDir, { recursive: true });
+        await fsp.mkdir(scratchDir, { recursive: true, mode: 0o700 });
         const scratch = path.join(scratchDir, `${randomBytes(8).toString("hex")}.${options.extension}`);
         try {
           if (!(await make(input, scratch))) throw new Error(`${variant} generation failed`);
+          if (options.validateOutput && !options.validateOutput((await fsp.stat(scratch)).size)) {
+            throw new Error("oversized preview");
+          }
           await fsp.rename(scratch, temp);
         } finally {
           await fsp.rm(scratch, { force: true });
@@ -820,72 +725,118 @@ export default async function plugin(bb: BbPluginApi) {
       });
     };
     return cache
-      .dedupe(`${variant}|${key}|${version}`, () => options.queue.run(task))
-      .catch((error: unknown) => {
+      .dedupe(`${variant}|${key}|${version}`, () => options.queue.run(task, { signal: disposed.signal, maxQueue: options.maxQueue }))
+      .catch((error: unknown): VariantResult => {
+        if (error instanceof QueueBusyError) {
+          bb.log.debug(`${variant} queue busy for ${handle.name}`);
+          return BUSY;
+        }
+        if (handle.version === version && !disposed.signal.aborted && !isAbortError(error)) {
+          handle.failedVariants.add(variant);
+        }
         bb.log.debug(`${variant} for ${handle.name} unavailable: ${String(error)}`);
         return null;
       });
   }
 
-  async function preview(handle: Handle): Promise<CacheEntry | null> {
+  async function preview(handle: Handle): Promise<VariantResult> {
     await refresh(handle).catch(() => undefined);
-    if (!wantsPreview(handle.name, handle.sizeBytes)) return null;
+    if (handle.spoofed || handle.blocked || isMissing(handle) || handle.failedVariants.has("preview") || !wantsPreview(handle.name, handle.sizeBytes)) {
+      return null;
+    }
     const hit = cached("preview", handle);
     if (hit) return hit;
     if (hasLocalSource(handle)) {
       const available = await tools();
-      const entry = await generate("preview", handle, { extension: "jpg", mime: "image/jpeg", queue: conversions }, async (input, output) =>
-        Boolean(await makeImagePreview(input, output, { maxDim: config.previewMaxDim, quality: config.previewQuality, tools: available, signal: disposed.signal })),
+      const native = isBrowserNativeImage(handle.name);
+      return generate(
+        "preview",
+        handle,
+        {
+          extension: "jpg",
+          mime: "image/jpeg",
+          queue: conversions,
+          maxQueue: MAX_CONVERSION_QUEUE,
+          validateOutput: native && handle.sizeBytes !== null ? (size) => size < handle.sizeBytes! : undefined,
+        },
+        async (input, output) =>
+          Boolean(await makeImagePreview(input, output, { maxDim: config.previewMaxDim, quality: config.previewQuality, tools: available, signal: disposed.signal })),
       );
-      // A preview no smaller than a PNG is pointless; HEIC and TIFF need it to show at all.
-      if (entry && isBrowserNativeImage(handle.name) && handle.sizeBytes !== null && entry.size >= handle.sizeBytes) return null;
-      return entry;
     }
-    if (remoteReady(handle) && handle.version) {
-      const result = await conversions.run(() =>
-        callHost(
-          "inspectAndPreview",
-          { path: handle.absPath!, rootDir: handle.root, knownVersion: null, maxDim: config.previewMaxDim, quality: config.previewQuality, wantPreview: true },
-          handle,
-        ),
-      );
-      if (result && !result.unchanged) {
-        applyStat(handle, result);
-        handle.width = result.width;
-        handle.height = result.height;
-        await storeBase64("preview", handle, result.preview);
-      }
-      return cached("preview", handle);
+    if (remoteReady(handle) && handle.version && handle.previewAttemptedVersion !== handle.version) {
+      const key = keyFor("preview", handle);
+      return cache
+        .dedupe(`preview|${key}|${handle.version}`, () =>
+          conversions.run(async (): Promise<VariantResult> => {
+            const result = await callHost(
+              "inspectAndPreview",
+              { path: handle.absPath!, rootDir: handle.root, knownVersion: null, maxDim: config.previewMaxDim, quality: config.previewQuality, wantPreview: true },
+              handle,
+            );
+            // Only record attempt/failure when the host answered cleanly — never on transient RPC errors.
+            if (!result) return !handle.blocked && !isMissing(handle) ? BUSY : null;
+            if (!result.unchanged) {
+              applyStat(handle, result);
+              if (result.spoofed) {
+                handle.spoofed = true;
+                return null;
+              }
+              handle.previewAttemptedVersion = result.version;
+              handle.width = result.width;
+              handle.height = result.height;
+              if (result.preview) await storeBase64("preview", handle, result.preview);
+              else handle.failedVariants.add("preview");
+            }
+            return cached("preview", handle);
+          }, { signal: disposed.signal, maxQueue: MAX_CONVERSION_QUEUE }),
+        )
+        .catch((error: unknown): VariantResult => (error instanceof QueueBusyError ? BUSY : null));
     }
     return null;
   }
 
-  async function poster(handle: Handle): Promise<CacheEntry | null> {
+  async function poster(handle: Handle): Promise<VariantResult> {
     await refresh(handle).catch(() => undefined);
+    if (handle.spoofed || handle.blocked || isMissing(handle) || handle.failedVariants.has("poster")) return null;
     const hit = cached("poster", handle);
     if (hit) return hit;
     if (hasLocalSource(handle) && (await tools()).ffmpeg) {
-      return generate("poster", handle, { extension: "jpg", mime: "image/jpeg", queue: conversions }, (input, output) =>
+      return generate("poster", handle, { extension: "jpg", mime: "image/jpeg", queue: conversions, maxQueue: MAX_CONVERSION_QUEUE }, (input, output) =>
         extractPoster(input, output, { signal: disposed.signal }),
       );
     }
-    if (remoteReady(handle)) {
-      const result = await conversions.run(() =>
-        callHost("probeVideo", { path: handle.absPath!, rootDir: handle.root, knownVersion: null, wantPoster: true }, handle),
-      );
-      if (result && !result.unchanged) {
-        applyStat(handle, result);
-        await storeBase64("poster", handle, result.poster);
-      }
-      return cached("poster", handle);
+    if (remoteReady(handle) && (!handle.version || handle.posterAttemptedVersion !== handle.version)) {
+      const key = keyFor("poster", handle);
+      return cache
+        .dedupe(`poster|${key}|${handle.version ?? "unversioned"}`, () =>
+          conversions.run(async (): Promise<VariantResult> => {
+            const result = await callHost("probeVideo", { path: handle.absPath!, rootDir: handle.root, knownVersion: null, wantPoster: true }, handle);
+            if (!result) return !handle.blocked && !isMissing(handle) ? BUSY : null;
+            if (!result.unchanged) {
+              applyStat(handle, result);
+              if (result.spoofed) {
+                handle.spoofed = true;
+                return null;
+              }
+              handle.posterAttemptedVersion = result.version;
+              if (result.poster) await storeBase64("poster", handle, result.poster);
+              else handle.failedVariants.add("poster");
+            }
+            return cached("poster", handle);
+          }, { signal: disposed.signal, maxQueue: MAX_CONVERSION_QUEUE }),
+        )
+        .catch((error: unknown): VariantResult => (error instanceof QueueBusyError ? BUSY : null));
     }
     return null;
   }
 
-  async function faststart(handle: Handle, options: { background: boolean }): Promise<CacheEntry | null> {
-    if (handle.moovAtEnd !== true || !isMp4Family(handle.name) || !(await tools()).ffmpeg) return null;
-    return generate("faststart", handle, { extension: "mp4", mime: "video/mp4", queue: options.background ? background : conversions }, (input, output) =>
-      remuxFaststart(input, output, { signal: disposed.signal }),
+  async function faststart(handle: Handle, options: { background: boolean }): Promise<VariantResult> {
+    if (handle.moovAtEnd !== true || !isMp4Family(handle.name) || !withinIngestLimit(handle) || !(await tools()).ffmpeg) return null;
+    return generate(
+      "faststart",
+      handle,
+      { extension: "mp4", mime: "video/mp4", queue: options.background ? background : conversions, maxQueue: MAX_BACKGROUND_QUEUE },
+      (input, output) => remuxFaststart(input, output, { signal: disposed.signal }),
     );
   }
 
@@ -895,30 +846,39 @@ export default async function plugin(bb: BbPluginApi) {
     return { cols: SPRITE_COUNT, count: SPRITE_COUNT, thumbWidth: SPRITE_THUMB_WIDTH, thumbHeight };
   }
 
-  async function sprite(handle: Handle): Promise<CacheEntry | null> {
+  async function sprite(handle: Handle): Promise<VariantResult> {
     const { durationSec, width, height } = handle;
-    if (!durationSec || !width || !height || !(await tools()).ffmpeg) return null;
-    return generate("sprite", handle, { extension: "jpg", mime: "image/jpeg", queue: background }, async (input, output) =>
+    if (!durationSec || !width || !height || !(await tools()).ffmpeg) {
+      if (handle.version && handle.probedVersion === handle.version) handle.failedVariants.add("sprite");
+      return null;
+    }
+    return generate("sprite", handle, { extension: "jpg", mime: "image/jpeg", queue: background, maxQueue: MAX_BACKGROUND_QUEUE }, async (input, output) =>
       Boolean(await makeSprite(input, output, { durationSec, width, height, signal: disposed.signal })),
     );
   }
 
-  /** Whether a compat transcode can actually run: ffmpeg plus the bytes here, or a copy that fits. */
   async function canCompat(handle: Handle): Promise<boolean> {
-    if (handle.kind !== "video" || !(await tools()).ffmpeg) return false;
+    if (handle.kind !== "video" || handle.spoofed || handle.failedVariants.has("compat") || !(await tools()).ffmpeg) return false;
     return hasLocalSource(handle) || (!handle.isLocal && Boolean(handle.version) && withinIngestLimit(handle));
   }
 
-  async function compat(handle: Handle): Promise<CacheEntry | null> {
+  const isCompatInFlight = (handle: Handle) =>
+    Boolean(handle.version && (cache.isInFlight(`compat|${keyFor("compat", handle)}|${handle.version}`) || cache.isInFlight(`ingest|${keyFor("original", handle)}|${handle.version}`)));
+
+  const isNonNativePreviewInFlight = (handle: Handle) =>
+    Boolean(handle.kind === "image" && needsConversion(handle.name) && handle.version && cache.isInFlight(`preview|${keyFor("preview", handle)}|${handle.version}`));
+
+  async function compat(handle: Handle): Promise<VariantResult> {
     await refresh(handle).catch(() => undefined);
     if (!(await canCompat(handle))) return null;
     if (!hasLocalSource(handle)) await ingest(handle);
-    return generate("compat", handle, { extension: "mp4", mime: "video/mp4", queue: compatQueue }, (input, output) =>
+    if (handle.spoofed) return null;
+    return generate("compat", handle, { extension: "mp4", mime: "video/mp4", queue: compatQueue, maxQueue: 8 }, (input, output) =>
       transcodeCompat(input, output, { signal: disposed.signal }),
     );
   }
 
-  // -- Items -----------------------------------------------------------------
+  // -- Items & folder listings -----------------------------------------------
 
   async function buildItem(handle: Handle): Promise<MediaItem> {
     const available = await tools();
@@ -927,13 +887,26 @@ export default async function plugin(bb: BbPluginApi) {
     const fastHit = has("faststart", handle);
     const spriteHit = has("sprite", handle);
     const canConvertHere = available.sips || available.ffmpeg || available.magick;
+    const eligible = !handle.spoofed && (handle.isLocal || !isMissing(handle));
     const hasPreview =
-      handle.kind === "image" && wantsPreview(handle.name, handle.sizeBytes) && (previewHit || (hasLocalSource(handle) && canConvertHere) || remoteReady(handle));
-    const hasPoster = handle.kind === "video" && (has("poster", handle) || (hasLocalSource(handle) && available.ffmpeg) || remoteReady(handle));
-    const warming = cache.isInFlight(`ingest|${keyFor("original", handle)}|${handle.version}`);
+      handle.kind === "image" &&
+      eligible &&
+      !handle.failedVariants.has("preview") &&
+      wantsPreview(handle.name, handle.sizeBytes) &&
+      (previewHit || (hasLocalSource(handle) && canConvertHere) || remoteReady(handle));
+    const hasPoster =
+      handle.kind === "video" &&
+      eligible &&
+      !handle.failedVariants.has("poster") &&
+      (has("poster", handle) || (hasLocalSource(handle) && available.ffmpeg) || remoteReady(handle));
+    const warming = Boolean(handle.version && cache.isInFlight(`ingest|${keyFor("original", handle)}|${handle.version}`));
+    const fastPending = handle.moovAtEnd === true && !fastHit && !handle.failedVariants.has("faststart") && withinIngestLimit(handle);
+    const spritePending = !spriteHit && !handle.failedVariants.has("sprite");
     const pending =
       Boolean(handle.refreshing) ||
-      (handle.kind === "video" && available.ffmpeg && ((handle.moovAtEnd === true && !fastHit) || !spriteHit) && (hasLocalSource(handle) || warming));
+      isCompatInFlight(handle) ||
+      isNonNativePreviewInFlight(handle) ||
+      (handle.kind === "video" && !handle.spoofed && available.ffmpeg && (fastPending || spritePending) && (hasLocalSource(handle) || warming));
     return {
       id: handle.id,
       name: handle.name,
@@ -965,32 +938,41 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  // -- Directory listings ----------------------------------------------------
-
-  const listings = new Map<string, { at: number; names: Promise<string[]> }>();
+  const listings = new Map<string, { at: number; failed: boolean; names: Promise<string[]> }>();
   function listFolder(hostId: string, folder: string): Promise<string[]> {
     const key = `${hostId}:${folder}`;
     const hit = listings.get(key);
-    if (hit && Date.now() - hit.at < DIRECTORY_TTL_MS) return hit.names;
+    if (hit && Date.now() - hit.at < (hit.failed ? DIRECTORY_FAIL_TTL_MS : DIRECTORY_TTL_MS)) return hit.names;
+    if (health.isLinkDown(hostId)) return Promise.resolve([]);
+    const startedAt = Date.now();
     const names = bb.sdk.hosts
       .directory({ hostId, path: folder })
-      .then((listing) => listing.entries.filter((entry) => entry.kind === "file" && mediaKind(entry.name)).map((entry) => entry.name));
-    names.catch(() => listings.delete(key));
-    listings.set(key, { at: Date.now(), names });
-    if (listings.size > 256) listings.delete(listings.keys().next().value!);
+      .then((listing) => {
+        health.markLinkUp(hostId);
+        return listing.entries.filter((entry) => entry.kind === "file" && isSafeFileName(entry.name) && mediaKind(entry.name)).map((entry) => entry.name);
+      })
+      .catch((error: unknown) => {
+        if (isLinkDownError(error)) health.markLinkDown(hostId, startedAt);
+        // Never overwrite a newer listing that started after this stale call timed out.
+        if (listings.get(key)?.names === names) {
+          setBounded(listings, key, { at: Date.now(), failed: true, names: Promise.resolve([]) }, MAX_LISTINGS);
+        }
+        bb.log.warn(`could not list media folder: ${String(error)}`);
+        return [] as string[];
+      });
+    setBounded(listings, key, { at: startedAt, failed: false, names }, MAX_LISTINGS);
     return names;
   }
 
   function fileName(file: string): { name: string; kind: MediaKind } {
     const name = path.posix.basename(file.replace(/\\/g, "/"));
-    const kind = mediaKind(name);
+    const kind = isSafeFileName(name) ? mediaKind(name) : null;
     if (!kind) throw new Error(`Not an image, video or audio file: ${name}`);
     return { name, kind };
   }
 
-  /** Background work once metadata is known: faststart and sprites locally, a raw copy for remote video. */
   async function warm(handle: Handle): Promise<void> {
-    if (handle.kind !== "video") return;
+    if (handle.kind !== "video" || handle.spoofed) return;
     if (handle.isLocal) {
       if (handle.moovAtEnd && withinIngestLimit(handle)) await faststart(handle, { background: false });
       await afterLocalCopy(handle);
@@ -1009,16 +991,12 @@ export default async function plugin(bb: BbPluginApi) {
       const location = await locate(source, file);
       const handle = register(location, name, kind, await primaryHostId().catch(() => null));
       const refreshed = refresh(handle);
-      if (handle.isLocal) {
-        await refreshed;
-      } else {
-        // A slow remote machine must not hold up a playable URL; the rest arrives via `status`.
-        await within(refreshed.catch((error: unknown) => bb.log.debug(`refresh failed: ${String(error)}`)), REMOTE_BUDGET_MS[kind]);
-      }
+      if (handle.isLocal) await refreshed;
+      else await raceBudget(refreshed.catch((error: unknown) => bb.log.debug(`refresh failed: ${String(error)}`)), REMOTE_BUDGET_MS[kind]);
       if (handle.blocked) throw new Error(`${name} links outside its folder.`);
       const warmed = refreshed.then(() => warm(handle)).catch((error: unknown) => bb.log.debug(`warm-up failed: ${String(error)}`));
-      if (handle.isLocal && handle.kind === "video" && handle.sizeBytes !== null && handle.sizeBytes <= LOCAL_FASTSTART_MAX_BYTES) {
-        await within(warmed, LOCAL_FASTSTART_WAIT_MS);
+      if (handle.isLocal && handle.kind === "video" && !handle.spoofed && handle.sizeBytes !== null && handle.sizeBytes <= LOCAL_FASTSTART_MAX_BYTES) {
+        await raceBudget(warmed, LOCAL_FASTSTART_WAIT_MS);
       }
       return { item: await buildItem(handle) };
     },
@@ -1029,17 +1007,13 @@ export default async function plugin(bb: BbPluginApi) {
       const primary = await primaryHostId().catch(() => null);
       let names: string[] = [];
       if (location.hostId && location.folder) {
-        try {
-          names = [...(await listFolder(location.hostId, location.folder))];
-        } catch (error) {
-          bb.log.warn(`could not list media folder: ${String(error)}`);
-        }
+        const listed = await raceBudget(listFolder(location.hostId, location.folder), DIRECTORY_TIMEOUT_MS);
+        if (listed === TIMED_OUT) bb.log.debug(`directory listing timed out for ${location.hostId}:${location.folder}`);
+        else names = [...listed];
       }
       if (!names.includes(name)) names.push(name);
       names.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
       const index = names.indexOf(name);
-      // Only a window around the opened file gets handles, so a huge folder
-      // never pushes the file being watched out of the registry.
       const items = names.map((entry, position) => {
         const kind = mediaKind(entry)!;
         const sibling = location.sibling(entry);
@@ -1053,7 +1027,6 @@ export default async function plugin(bb: BbPluginApi) {
           originalUrl: mediaUrl(handle, "original"),
         };
       });
-      // Re-touch the opened file last so it is the most recently used.
       register(location, name, mediaKind(name)!, primary);
       return { items, index };
     },
@@ -1062,17 +1035,20 @@ export default async function plugin(bb: BbPluginApi) {
       let queued = 0;
       for (const id of ids) {
         const handle = getHandle(id);
-        if (!handle) continue;
+        if (!handle || handle.blocked || handle.spoofed || isMissing(handle)) continue;
         queued += 1;
         void background
-          .run(async () => {
-            await refresh(handle);
-            if (handle.kind === "image") await preview(handle);
-            if (handle.kind === "video") {
-              await poster(handle);
-              if (!handle.isLocal) void ingest(handle);
-            }
-          })
+          .run(
+            async () => {
+              await refresh(handle);
+              if (handle.kind === "image") await preview(handle);
+              if (handle.kind === "video") {
+                await poster(handle);
+                if (!handle.isLocal) void ingest(handle);
+              }
+            },
+            { signal: disposed.signal, maxQueue: MAX_BACKGROUND_QUEUE },
+          )
           .catch((error: unknown) => bb.log.debug(`prefetch failed: ${String(error)}`));
       }
       return { queued };
@@ -1095,86 +1071,120 @@ export default async function plugin(bb: BbPluginApi) {
 
   // -- HTTP ------------------------------------------------------------------
 
-  /**
-   * Serve a file pinned by an open descriptor: headers and bytes come from
-   * the same inode even if the path is replaced or evicted meanwhile. Returns
-   * null when the file cannot be opened. A URL whose `v` names a different
-   * version than the one on disk gets 410 instead of mixed bytes.
-   */
   async function servePinned(
     request: Request,
     file: string,
-    args: { variant: Variant; v: string; contentType: string; version?: string; onStat?: (version: string, size: number) => void },
+    args: { variant: Variant; v: string; contentType: string; fileName?: string; version?: string; onStat?: (version: string, size: number) => void },
   ): Promise<Response | null> {
-    const fd = await fsp.open(file, "r").catch(() => null);
-    if (!fd) return null;
+    const opened = await openRegularFile(file).catch(() => null);
+    if (!opened) return null;
+    const { fd, stat } = opened;
     let streaming = false;
     try {
-      const stat = await fd.stat();
       const version = args.version ?? versionOf(stat);
       args.onStat?.(version, stat.size);
       if (args.v && args.v !== version) return changed();
+      let contentType = args.contentType;
+      if (args.variant === "original" && args.fileName && stat.size > 0) {
+        const sniffLen = Math.min(stat.size, extensionOf(args.fileName) === "svg" ? SVG_SNIFF_BYTES : SNIFF_BYTES);
+        const verdict = resolveSafeMime(await readFdHead(fd, sniffLen), args.fileName);
+        if (!verdict.ok) return plain(415, verdict.reason);
+        contentType = verdict.mime;
+      }
       const plan = planResponse({
         method: request.method,
         headers: request.headers,
         size: stat.size,
         etag: etagOf(version, args.variant),
-        contentType: args.contentType,
+        contentType,
         immutable: Boolean(args.v),
       });
       if (!plan.range) return new Response(null, { status: plan.status, headers: plan.headers });
+      const body = fileStream(fd, plan.range, request.signal);
       streaming = true;
-      return new Response(fileStream(fd, plan.range, request.signal), { status: plan.status, headers: plan.headers });
+      return new Response(body, { status: plan.status, headers: plan.headers });
     } finally {
-      if (!streaming) await fd.close();
+      if (!streaming) await fd.close().catch(() => undefined);
     }
   }
 
-  const serveEntry = async (request: Request, entry: CacheEntry, variant: Variant, v: string, contentType = entry.mime) =>
-    (await servePinned(request, entry.path, { variant, v, contentType, version: entry.version })) ?? plain(404, "Not available.");
+  const serveEntry = async (request: Request, entry: CacheEntry, variant: Exclude<Variant, "original">, v: string) =>
+    (await servePinned(request, entry.path, { variant, v, contentType: safeDerivedMime(variant, entry.mime), version: entry.version })) ??
+    plain(404, "Not available.");
 
-  /** Stream BB's own file route for a remote file not cached yet. */
   async function proxy(request: Request, handle: Handle, v: string): Promise<Response> {
     if (v && handle.version && v !== handle.version) return changed();
+    if (health.isLinkDown(handle.hostId)) return plain(504, "Remote host is temporarily unreachable.");
     const etag = handle.version ? etagOf(handle.version, "original") : null;
     if (etag && noneMatch(request.headers.get("if-none-match"), etag)) {
-      return new Response(null, { status: 304, headers: { ETag: etag, "X-Content-Type-Options": "nosniff" } });
+      return new Response(null, { status: 304, headers: { ETag: etag, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" } });
     }
     const headers = new Headers();
-    // If-Range is ours to judge: our ETag is not BB's.
     const ifRange = request.headers.get("if-range");
     const range = request.headers.get("range");
-    if (range && (!ifRange || ifRange.trim() === etag)) headers.set("range", range);
+    if (range && (etag ? ifRangeMatches(ifRange, etag) : !ifRange)) headers.set("range", range);
     for (const name of ["cookie", "authorization"]) {
       const value = request.headers.get(name);
       if (value) headers.set(name, value);
     }
+    if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+    const startedAt = Date.now();
     let upstream: Response;
     try {
-      upstream = await fetch(new URL(handle.upstreamUrl, bb.server.loopbackBaseUrl), { method: request.method === "HEAD" ? "HEAD" : "GET", headers, signal: request.signal, redirect: "manual" });
+      upstream = await fetchWithHeaderTimeout(
+        assertLoopbackUrl(handle.upstreamUrl, bb.server.loopbackBaseUrl),
+        { method: request.method === "HEAD" ? "HEAD" : "GET", headers, redirect: "manual" },
+        PROXY_HEADER_TIMEOUT_MS,
+        AbortSignal.any([request.signal, disposed.signal]),
+      );
     } catch (error) {
-      return plain(502, `Could not reach the file: ${String(error)}`);
+      if (!request.signal.aborted && !disposed.signal.aborted && isLinkDownError(error)) health.markLinkDown(handle.hostId, startedAt);
+      bb.log.debug(`proxy fetch failed for ${handle.name}: ${String(error)}`);
+      return plain(502, "Could not reach the file.");
     }
     if (![200, 206, 416].includes(upstream.status)) {
-      await upstream.body?.cancel();
-      return plain(upstream.status === 404 ? 404 : 502, `The file could not be read (${upstream.status}).`);
+      await upstream.body?.cancel().catch(() => undefined);
+      if (upstream.status === 504) health.markLinkDown(handle.hostId, startedAt);
+      if (upstream.status === 404) handle.missingUntil = Date.now() + MISSING_TTL_MS;
+      return plain(upstream.status === 404 ? 404 : upstream.status === 504 ? 504 : 502, `The file could not be read (${upstream.status}).`);
     }
-    // The upstream representation must be the version this URL names.
-    const total = upstream.status === 206 ? Number(/\/(\d+)$/.exec(upstream.headers.get("content-range") ?? "")?.[1]) : upstream.status === 200 ? Number(upstream.headers.get("content-length")) : NaN;
-    if (handle.sizeBytes !== null && Number.isFinite(total) && total !== handle.sizeBytes) {
-      await upstream.body?.cancel();
+    health.markLinkUp(handle.hostId);
+    const total =
+      upstream.status === 206
+        ? parseContentLength(/\/(\d+)$/.exec(upstream.headers.get("content-range") ?? "")?.[1] ?? null)
+        : upstream.status === 200
+          ? parseContentLength(upstream.headers.get("content-length"))
+          : null;
+    if (handle.sizeBytes !== null && total !== null && total !== handle.sizeBytes) {
+      await upstream.body?.cancel().catch(() => undefined);
       handle.verifiedAt = 0;
       return changed();
     }
-    const out = new Headers({ "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes", "Content-Type": mimeType(handle.name) });
+    let contentType = mimeType(handle.name);
+    let body: ReadableStream<Uint8Array> | null = request.method === "HEAD" ? null : upstream.body;
+    const startsAtZero = upstream.status === 200 || (upstream.status === 206 && /^bytes\s+0-/.test(upstream.headers.get("content-range") ?? ""));
+    if (body && startsAtZero) {
+      const peek = await peekStreamHead(body, extensionOf(handle.name) === "svg" ? SVG_SNIFF_BYTES : SNIFF_BYTES);
+      if (peek.head.byteLength > 0) {
+        const verdict = resolveSafeMime(peek.head, handle.name);
+        if (!verdict.ok) {
+          if (handle.version) handle.spoofed = true;
+          await peek.cancel();
+          return plain(415, verdict.reason);
+        }
+        contentType = verdict.mime;
+      }
+      body = peek.body;
+    }
+    const out = new Headers({ "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Accept-Ranges": "bytes", "Content-Type": contentType });
     for (const name of ["content-length", "content-range", "last-modified"]) {
       const value = upstream.headers.get(name);
       if (value) out.set(name, value);
     }
     if (etag) out.set("ETag", etag);
     out.set("Cache-Control", etag && v ? "private, max-age=31536000, immutable" : "private, max-age=60");
-    if (mimeType(handle.name) === "image/svg+xml") out.set("Content-Security-Policy", "sandbox");
-    return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: out });
+    if (contentType === "image/svg+xml") out.set("Content-Security-Policy", "sandbox");
+    return new Response(body, { status: upstream.status, headers: out });
   }
 
   async function serveOriginal(request: Request, handle: Handle, v: string): Promise<Response> {
@@ -1187,6 +1197,7 @@ export default async function plugin(bb: BbPluginApi) {
             variant: "original",
             v,
             contentType,
+            fileName: handle.name,
             onStat: (version, sizeBytes) => version !== handle.version && applyStat(handle, { version, sizeBytes }),
           })
         : null;
@@ -1194,18 +1205,23 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const raw = cached("original", handle);
     if (raw) {
-      const response = await servePinned(request, raw.path, { variant: "original", v, contentType, version: raw.version });
+      const response = await servePinned(request, raw.path, { variant: "original", v, contentType, fileName: handle.name, version: raw.version });
       if (response) return response;
     }
     if (handle.version && withinIngestLimit(handle)) void ingest(handle);
     return proxy(request, handle, v);
   }
 
-  function redirectToOriginal(handle: Handle, base: URL): Response {
+  function redirectToOriginal(handle: Handle, base: URL, temporary = false): Response {
     const target = new URL(mediaUrl(handle, "original"), base);
     return new Response(null, {
       status: 307,
-      headers: { Location: target.pathname + target.search, "Cache-Control": "private, max-age=60", "X-Content-Type-Options": "nosniff" },
+      headers: {
+        Location: target.pathname + target.search,
+        "Cache-Control": temporary ? "no-store" : "private, max-age=60",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+      },
     });
   }
 
@@ -1220,40 +1236,57 @@ export default async function plugin(bb: BbPluginApi) {
     const handle = getHandle(id);
     if (!handle) return plain(404, "This media link expired.");
     if (handle.blocked) return plain(403, "This file links outside its folder.");
-    // A versioned URL whose derived file is already on disk needs no freshness
-    // check: cache files are immutable per version, so skip the host round trip.
     if (v && variant !== "original") {
+      if (handle.isLocal && handle.root && !handle.verifiedAt) {
+        await confinedLocal(handle).catch(() => null);
+        if (handle.blocked) return plain(403, "This file links outside its folder.");
+      }
       const key = keyFor(variant as Variant, handle);
       const entry = cache.peekVersion(key) === v ? cache.get(key, v) : null;
-      if (entry) return serveEntry(request, entry, variant as Variant, v);
+      if (entry) return serveEntry(request, entry, variant as Exclude<Variant, "original">, v);
     }
     switch (variant as Variant) {
       case "original":
         return serveOriginal(request, handle, v);
       case "preview": {
-        const entry = handle.kind === "image" ? await preview(handle) : null;
+        if (handle.kind !== "image") return redirectToOriginal(handle, url);
+        const raced = await raceBudget(preview(handle), VARIANT_WAIT_MS);
         if (handle.blocked) return plain(403, "This file links outside its folder.");
-        // No preview (small, vector, animated, or no tools): the original is the preview.
-        return entry ? serveEntry(request, entry, "preview", v) : redirectToOriginal(handle, url);
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+        if (raced === TIMED_OUT || raced === BUSY) {
+          return isBrowserNativeImage(handle.name) ? redirectToOriginal(handle, url, true) : plain(503, "Preview is still being prepared.", { "Retry-After": "1" });
+        }
+        return raced ? serveEntry(request, raced, "preview", v) : redirectToOriginal(handle, url);
       }
       case "poster": {
-        const entry = handle.kind === "video" ? await poster(handle) : null;
-        return entry ? serveEntry(request, entry, "poster", v) : plain(404, "No poster for this file.");
+        if (handle.kind !== "video") return plain(404, "No poster for this file.");
+        const raced = await raceBudget(poster(handle), VARIANT_WAIT_MS);
+        if (handle.blocked) return plain(403, "This file links outside its folder.");
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+        if (raced === BUSY) return plain(503, "Poster queue is busy.", { "Retry-After": "1" });
+        return raced && raced !== TIMED_OUT ? serveEntry(request, raced, "poster", v) : plain(404, "No poster for this file.");
       }
       case "faststart": {
-        await refresh(handle).catch(() => undefined);
-        const entry = cached("faststart", handle) ?? (handle.isLocal ? await faststart(handle, { background: false }) : null);
-        // Never redirect: a media element keeps re-requesting this URL, and
-        // its byte offsets must not switch layouts mid-playback.
-        return entry ? serveEntry(request, entry, "faststart", v) : plain(404, "Not remuxed yet.");
+        await raceBudget(refresh(handle).catch(() => undefined), VARIANT_WAIT_MS);
+        if (handle.blocked) return plain(403, "This file links outside its folder.");
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+        const hit = cached("faststart", handle);
+        if (hit) return serveEntry(request, hit, "faststart", v);
+        const raced = handle.isLocal ? await raceBudget(faststart(handle, { background: false }), VARIANT_WAIT_MS) : null;
+        if (raced === BUSY) return plain(503, "Remux queue is busy.", { "Retry-After": "1" });
+        return raced && raced !== TIMED_OUT ? serveEntry(request, raced, "faststart", v) : plain(404, "Not remuxed yet.");
       }
       case "sprite": {
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
         const entry = cached("sprite", handle);
         return entry ? serveEntry(request, entry, "sprite", v) : plain(404, "No sprite yet.");
       }
       case "compat": {
-        const entry = await compat(handle);
-        return entry ? serveEntry(request, entry, "compat", v) : plain(404, "This video cannot be converted here.");
+        const raced = await raceBudget(compat(handle), VARIANT_WAIT_MS);
+        if (handle.blocked) return plain(403, "This file links outside its folder.");
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+        if (raced === TIMED_OUT || raced === BUSY) return plain(503, "Transcoding in progress.", { "Retry-After": "1" });
+        return raced ? serveEntry(request, raced, "compat", v) : plain(404, "This video cannot be converted here.");
       }
     }
   }
