@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { PluginFileOpenerProps, PluginMessageDirectiveProps } from "@get-bb/plugin-sdk/app";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -90,6 +90,30 @@ describe("right-panel viewer", () => {
     expect(await screen.findByRole("img", { name: "b.png" })).toBeTruthy();
     expect(calls.filter((call) => call.method === "resolvePrimary").map((call) => (call.input as { path: string }).path)).toContain("shots/b.png");
     await waitFor(() => expect(calls.some((call) => call.method === "prefetch")).toBe(true));
+  });
+
+  it("steps and closes with the filmstrip open when scrollIntoView returns a promise, as in Chromium", async () => {
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function () {
+      return Promise.resolve();
+    } as unknown as typeof original;
+    try {
+      const { view } = await openPanel();
+      // Earlier tests leave their panels mounted; look only inside this one.
+      const panel = within(view.container);
+      const image = await panel.findByRole("img", { name: "a.png" });
+      await panel.findByText("1 / 3");
+      fireEvent.click(panel.getByRole("button", { name: "Show filmstrip" }));
+      expect(panel.getByRole("listbox", { name: "Files in this folder" })).toBeTruthy();
+
+      fireEvent.keyDown(image, { key: "ArrowRight" });
+      expect(await panel.findByRole("img", { name: "b.png" })).toBeTruthy();
+      expect(panel.getByRole("option", { name: "b.png" }).getAttribute("aria-selected")).toBe("true");
+      expect(() => view.unmount()).not.toThrow();
+    } finally {
+      Element.prototype.scrollIntoView = original;
+      window.localStorage.removeItem("media-viewer:filmstrip");
+    }
   });
 
   it("opens the info popover with I and closes it with Escape", async () => {

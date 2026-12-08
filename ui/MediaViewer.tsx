@@ -116,7 +116,10 @@ function MediaElement(props: {
 
 function Filmstrip({ items, index, onPick }: { items: SiblingStub[]; index: number; onPick: (index: number) => void }) {
   const current = useRef<HTMLButtonElement>(null);
-  useEffect(() => current.current?.scrollIntoView({ block: "nearest", inline: "nearest" }), [index]);
+  // Block body: Chromium's scrollIntoView returns a Promise, which React would call as the cleanup.
+  useEffect(() => {
+    current.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [index]);
   return (
     <div role="listbox" aria-label="Files in this folder" aria-orientation="horizontal" className="flex h-16 shrink-0 gap-1.5 overflow-x-auto overscroll-x-contain border-t border-border bg-background px-2 py-1.5">
       {items.map((entry, position) => {
@@ -197,7 +200,9 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
   const layoutSize = natural ?? loaded;
   const ready = readySrc !== null && readySrc === display;
 
-  useEffect(() => setRotation(0), [item?.id]);
+  useEffect(() => {
+    setRotation(0);
+  }, [item?.id]);
 
   // Preview → original, decoded offscreen and swapped without moving the view.
   const startUpgrade = useCallback(() => {

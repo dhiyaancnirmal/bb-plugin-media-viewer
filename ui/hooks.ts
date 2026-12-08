@@ -57,7 +57,9 @@ export function useViewerData(source: MediaSource | null, initialPath: string): 
   const [listed, setListed] = useState(false);
   const generation = useRef(0);
 
-  useEffect(() => setPath(initialPath), [initialPath, sourceKey]);
+  useEffect(() => {
+    setPath(initialPath);
+  }, [initialPath, sourceKey]);
 
   // Phase 1: the file itself.
   const resolve = useCallback(
