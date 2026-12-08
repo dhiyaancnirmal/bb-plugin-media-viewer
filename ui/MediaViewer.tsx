@@ -99,14 +99,14 @@ function MediaElement(props: {
     return <audio ref={ref} src={props.src} preload="metadata" onLoadedMetadata={onLoadedMetadata} onLoadedData={props.onReady} onError={props.onError} />;
   }
   return (
-    <video
+        <video
       ref={ref}
       src={props.src}
       poster={props.poster}
       playsInline
       preload="metadata"
       disablePictureInPicture={false}
-      className="block size-full"
+      className="block size-full object-scale-down"
       onLoadedMetadata={onLoadedMetadata}
       onLoadedData={props.onReady}
       onError={props.onError}
@@ -159,7 +159,7 @@ function Notice({ children, tone = "muted" }: { children: ReactNode; tone?: "mut
 }
 
 export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUseBbPreview }: Props) {
-  const data = useViewerData(source, path);
+  const data = useViewerData(source, path, { inline });
   const { item, siblings, index } = data;
   const kind = item?.kind ?? mediaKind(data.name) ?? "image";
   const root = useRef<HTMLDivElement>(null);
@@ -237,8 +237,32 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
   };
   const onScale = useCallback((scale: number) => upgradeCheck.current(scale), []);
 
+  const [compatWaiting, setCompatWaiting] = useState(false);
+  const [compatRetry, setCompatRetry] = useState(0);
+
+  useEffect(() => {
+    setCompatWaiting(false);
+    setCompatRetry(0);
+  }, [itemKey, current.index]);
+
+  // Once a background compat transcode finishes (`pending` clears), retry the media element.
+  useEffect(() => {
+    if (!compatWaiting || !item || item.pending) return;
+    setCompatWaiting(false);
+    setCompatRetry((count) => count + 1);
+  }, [compatWaiting, item]);
+
   const fail = useCallback(async () => {
     if (!item) return;
+    // Background compat transcodes return 503 while running so HTTP handlers stay sub-second;
+    // refresh status once and wait for `pending` to clear before falling through to direct.
+    if (candidate?.label === "Converted for this browser" && compatRetry === 0) {
+      const latest = await data.pollStatus();
+      if (latest?.pending) {
+        setCompatWaiting(true);
+        return;
+      }
+    }
     // A plugin reload forgets media handles; mint a new one once.
     if (recovered.current !== itemKey) {
       recovered.current = itemKey;
@@ -248,7 +272,7 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
       const base = previous.key === itemKey ? previous : { key: itemKey, index: 0, failed: false };
       return base.index + 1 < sources.length ? { ...base, index: base.index + 1 } : { ...base, failed: true };
     });
-  }, [item, itemKey, sources.length, data]);
+  }, [item, itemKey, candidate?.label, compatRetry, sources.length, data]);
 
   const onMediaElement = useCallback((element: HTMLMediaElement | null) => setMedia(element), []);
 
@@ -423,8 +447,7 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
                 alt={item.name}
                 draggable={false}
                 decoding="async"
-                className="relative block size-full max-w-none select-none transition-opacity duration-150 ease-out motion-reduce:transition-none"
-                style={{ opacity: ready || upgraded?.key === itemKey ? 1 : 0 }}
+                className={`relative block size-full select-none ${layoutSize ? "max-w-none" : "object-scale-down"}`}
                 onLoad={(event) => {
                   const element = event.currentTarget;
                   setLoadedSize({ src: display, size: { width: element.naturalWidth, height: element.naturalHeight } });
@@ -433,9 +456,9 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
                 onError={() => void fail()}
               />
             </>
-          ) : (
+          ) : compatWaiting ? null : (
             <MediaElement
-              key={`${item.id}:${display}`}
+              key={`${item.id}:${display}:${compatRetry}`}
               kind="video"
               src={display}
               poster={item.urls.poster ? absolute(item.urls.poster) : undefined}

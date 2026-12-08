@@ -44,15 +44,46 @@ type Row = { key: string; file: string; size: number; mime: string; version: str
 
 const TMP_MARKER = ".tmp-";
 const TEMP_GRACE_MS = 15 * 60 * 1000;
+const MAX_PENDING_TOUCHES = 512;
 
-/** Counting semaphore: at most `limit` tasks run at once, the rest queue. */
+export type SemaphoreRunOptions = {
+  signal?: AbortSignal;
+  /** Reject immediately if this many callers are already waiting in line. */
+  maxQueue?: number;
+};
+
+/** Counting semaphore: at most `limit` tasks run at once; queued waiters honor abort and queue bounds. */
 export class Semaphore {
   private active = 0;
   private readonly queue: Array<() => void> = [];
-  constructor(private readonly limit: number) {}
+  private readonly limit: number;
 
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) await new Promise<void>((resolve) => this.queue.push(resolve));
+  constructor(limit: number) {
+    if (!Number.isInteger(limit) || limit < 1) throw new RangeError(`Semaphore limit must be >= 1, got ${limit}`);
+    this.limit = limit;
+  }
+
+  async run<T>(task: () => Promise<T>, options: SemaphoreRunOptions = {}): Promise<T> {
+    const { signal, maxQueue } = options;
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    if (this.active >= this.limit) {
+      if (maxQueue !== undefined && this.queue.length >= maxQueue) {
+        throw new Error("Conversion queue is busy.");
+      }
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const index = this.queue.indexOf(wake);
+          if (index >= 0) this.queue.splice(index, 1);
+          reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        this.queue.push(wake);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
     this.active += 1;
     try {
       return await task();
@@ -69,8 +100,26 @@ export class Semaphore {
 
 export class MediaCache {
   private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly pendingTouches = new Map<string, { at: number; hits: number }>();
   private hits = 0;
   private misses = 0;
+
+  private readonly stmtGet: Database.Statement;
+  private readonly stmtHas: Database.Statement;
+  private readonly stmtPeek: Database.Statement;
+  private readonly stmtFile: Database.Statement;
+  private readonly stmtTouch: Database.Statement;
+  private readonly stmtUpsert: Database.Statement;
+  private readonly stmtDeleteKey: Database.Statement;
+  private readonly stmtDeleteFile: Database.Statement;
+  private readonly stmtExpired: Database.Statement;
+  private readonly stmtTotal: Database.Statement;
+  private readonly stmtOldest: Database.Statement;
+  private readonly stmtAllFiles: Database.Statement;
+  private readonly stmtAllKeys: Database.Statement;
+  private readonly stmtStats: Database.Statement;
+  private readonly flushTx: (entries: Array<[string, { at: number; hits: number }]>) => void;
+  private readonly deleteKeysTx: (keys: string[]) => string[];
 
   constructor(
     private readonly options: {
@@ -82,10 +131,71 @@ export class MediaCache {
     },
   ) {
     fs.mkdirSync(options.dir, { recursive: true, mode: 0o700 });
+    const db = options.db;
+    this.stmtGet = db.prepare("SELECT key, file, size, mime, version, accessed_at FROM media_cache WHERE key = ?");
+    this.stmtHas = db.prepare("SELECT file, version, accessed_at FROM media_cache WHERE key = ?");
+    this.stmtPeek = db.prepare("SELECT version FROM media_cache WHERE key = ?");
+    this.stmtFile = db.prepare("SELECT file FROM media_cache WHERE key = ?");
+    this.stmtTouch = db.prepare("UPDATE media_cache SET accessed_at = MAX(accessed_at, ?), hits = hits + ? WHERE key = ?");
+    this.stmtUpsert = db.prepare(
+      `INSERT INTO media_cache (key, file, size, mime, version, created_at, accessed_at, hits)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT(key) DO UPDATE SET file = excluded.file, size = excluded.size, mime = excluded.mime,
+         version = excluded.version, created_at = excluded.created_at, accessed_at = excluded.accessed_at, hits = 0`,
+    );
+    this.stmtDeleteKey = db.prepare("DELETE FROM media_cache WHERE key = ?");
+    this.stmtDeleteFile = db.prepare("DELETE FROM media_cache WHERE file = ?");
+    this.stmtExpired = db.prepare("SELECT key FROM media_cache WHERE accessed_at < ?");
+    this.stmtTotal = db.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM media_cache");
+    this.stmtOldest = db.prepare("SELECT key, size FROM media_cache ORDER BY accessed_at ASC LIMIT 32");
+    this.stmtAllFiles = db.prepare("SELECT file FROM media_cache");
+    this.stmtAllKeys = db.prepare("SELECT key FROM media_cache");
+    this.stmtStats = db.prepare("SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM media_cache");
+    this.flushTx = db.transaction((entries) => {
+      for (const [key, touch] of entries) this.stmtTouch.run(touch.at, touch.hits, key);
+    });
+    this.deleteKeysTx = db.transaction((keys) => {
+      const files: string[] = [];
+      for (const key of keys) {
+        const row = this.stmtFile.get(key) as { file: string } | undefined;
+        if (!row) continue;
+        this.stmtDeleteKey.run(key);
+        this.pendingTouches.delete(key);
+        files.push(row.file);
+      }
+      return files;
+    });
   }
 
   private now(): number {
     return this.options.now?.() ?? Date.now();
+  }
+
+  private maxBytes(): number {
+    const raw = this.options.maxBytes();
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  }
+
+  private ttlMs(): number {
+    const raw = this.options.ttlMs();
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+
+  private effectiveAccessedAt(key: string, rowAccessedAt: number): number {
+    const pending = this.pendingTouches.get(key);
+    return pending && pending.at > rowAccessedAt ? pending.at : rowAccessedAt;
+  }
+
+  /** Persist buffered LRU access timestamps and hit counters in a single transaction. */
+  flush(): void {
+    if (!this.pendingTouches.size) return;
+    const batch = [...this.pendingTouches.entries()];
+    this.pendingTouches.clear();
+    try {
+      this.flushTx(batch);
+    } catch {
+      // Ignore flush failure if the database is closing during teardown.
+    }
   }
 
   /**
@@ -101,47 +211,62 @@ export class MediaCache {
 
   /** Whether one artifact of `size` bytes may enter the cache at all. */
   admits(size: number): boolean {
-    return size <= this.maxEntryBytes();
+    return Number.isFinite(size) && size >= 0 && size <= this.maxEntryBytes();
   }
 
   private maxEntryBytes(): number {
-    return Math.floor(this.options.maxBytes() * 0.75);
+    return Math.floor(this.maxBytes() * 0.75);
   }
 
   private absolute(file: string): string {
-    return path.join(this.options.dir, file);
+    if (path.isAbsolute(file) || file.split(/[\\/]/).includes("..")) {
+      throw new Error(`Invalid cache file path: ${file}`);
+    }
+    const resolved = path.resolve(this.options.dir, file);
+    const base = path.resolve(this.options.dir);
+    if (resolved === base || !resolved.startsWith(base + path.sep)) {
+      throw new Error(`Cache file escapes root: ${file}`);
+    }
+    return resolved;
   }
 
-  /** A fresh entry for `key` at `version`, or null. Touches it for LRU. */
+  /** A fresh entry for `key` at `version`, or null. Records an LRU touch without blocking on a SQLite write. */
   get(key: string, version: string): CacheEntry | null {
-    const row = this.options.db.prepare("SELECT * FROM media_cache WHERE key = ?").get(key) as Row | undefined;
-    if (!row || row.version !== version || this.now() - row.accessed_at > this.options.ttlMs()) {
+    const row = this.stmtGet.get(key) as Row | undefined;
+    const now = this.now();
+    if (!row || row.version !== version || now - this.effectiveAccessedAt(key, row.accessed_at) > this.ttlMs()) {
       if (row && row.version !== version) this.remove(key);
       this.misses += 1;
       return null;
     }
     const absolute = this.absolute(row.file);
     if (!fs.existsSync(absolute)) {
-      this.options.db.prepare("DELETE FROM media_cache WHERE key = ?").run(key);
+      this.stmtDeleteKey.run(key);
+      this.pendingTouches.delete(key);
       this.misses += 1;
       return null;
     }
-    this.options.db.prepare("UPDATE media_cache SET accessed_at = ?, hits = hits + 1 WHERE key = ?").run(this.now(), key);
+    const previous = this.pendingTouches.get(key);
+    this.pendingTouches.set(key, { at: Math.max(now, previous?.at ?? 0), hits: (previous?.hits ?? 0) + 1 });
+    if (this.pendingTouches.size >= MAX_PENDING_TOUCHES) this.flush();
     this.hits += 1;
     return { key, path: absolute, size: row.size, mime: row.mime, version: row.version };
   }
 
   /** Whether a fresh entry exists, without touching it or counting a hit or miss. */
   has(key: string, version: string): boolean {
-    const row = this.options.db.prepare("SELECT file, version, accessed_at FROM media_cache WHERE key = ?").get(key) as
-      | { file: string; version: string; accessed_at: number }
-      | undefined;
-    return Boolean(row && row.version === version && this.now() - row.accessed_at <= this.options.ttlMs() && fs.existsSync(this.absolute(row.file)));
+    const row = this.stmtHas.get(key) as { file: string; version: string; accessed_at: number } | undefined;
+    return Boolean(
+      row &&
+        row.version === version &&
+        this.now() - this.effectiveAccessedAt(key, row.accessed_at) <= this.ttlMs() &&
+        fs.existsSync(this.absolute(row.file)),
+    );
   }
 
   /** The version last stored under `key`, without touching it. */
   peekVersion(key: string): string | null {
-    const row = this.options.db.prepare("SELECT version FROM media_cache WHERE key = ?").get(key) as { version: string } | undefined;
+    const row = this.stmtPeek.get(key) as { version: string } | undefined;
     return row?.version ?? null;
   }
 
@@ -164,16 +289,10 @@ export class MediaCache {
       // Check admission before anything is evicted to make room.
       if (!this.admits(size)) throw new Error(`Too large to cache: ${size} bytes`);
       await fsp.rename(temp, target);
-      const previous = this.options.db.prepare("SELECT file FROM media_cache WHERE key = ?").get(key) as { file: string } | undefined;
+      const previous = this.stmtFile.get(key) as { file: string } | undefined;
       const now = this.now();
-      this.options.db
-        .prepare(
-          `INSERT INTO media_cache (key, file, size, mime, version, created_at, accessed_at, hits)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-           ON CONFLICT(key) DO UPDATE SET file = excluded.file, size = excluded.size, mime = excluded.mime,
-             version = excluded.version, created_at = excluded.created_at, accessed_at = excluded.accessed_at`,
-        )
-        .run(key, file, size, meta.mime, meta.version, now, now);
+      this.pendingTouches.delete(key);
+      this.stmtUpsert.run(key, file, size, meta.mime, meta.version, now, now);
       // Readers holding the old version's descriptor keep reading it after unlink.
       if (previous && previous.file !== file) fs.rmSync(this.absolute(previous.file), { force: true });
       this.evict();
@@ -185,14 +304,15 @@ export class MediaCache {
   }
 
   putBuffer(key: string, meta: { mime: string; version: string; extension: string }, bytes: Uint8Array): Promise<CacheEntry> {
+    if (!this.admits(bytes.byteLength)) {
+      return Promise.reject(new Error(`Too large to cache: ${bytes.byteLength} bytes`));
+    }
     return this.put(key, meta, (temp) => fsp.writeFile(temp, bytes, { mode: 0o600 }));
   }
 
   remove(key: string): void {
-    const row = this.options.db.prepare("SELECT file FROM media_cache WHERE key = ?").get(key) as { file: string } | undefined;
-    if (!row) return;
-    this.options.db.prepare("DELETE FROM media_cache WHERE key = ?").run(key);
-    fs.rmSync(this.absolute(row.file), { force: true });
+    const files = this.deleteKeysTx([key]);
+    for (const file of files) fs.rmSync(this.absolute(file), { force: true });
   }
 
   /**
@@ -213,28 +333,32 @@ export class MediaCache {
 
   /** Drop expired entries, then least-recently-used ones until under the cap. */
   evict(): number {
-    const db = this.options.db;
-    let removed = 0;
-    const expired = db.prepare("SELECT key FROM media_cache WHERE accessed_at < ?").all(this.now() - this.options.ttlMs()) as { key: string }[];
-    for (const { key } of expired) {
-      this.remove(key);
-      removed += 1;
+    this.flush();
+    const toRemove: string[] = [];
+    const expired = this.stmtExpired.all(this.now() - this.ttlMs()) as { key: string }[];
+    for (const { key } of expired) toRemove.push(key);
+    if (toRemove.length) {
+      for (const file of this.deleteKeysTx(toRemove)) fs.rmSync(this.absolute(file), { force: true });
     }
-    const maxBytes = this.options.maxBytes();
-    let total = (db.prepare("SELECT COALESCE(SUM(size), 0) AS total FROM media_cache").get() as { total: number }).total;
+    let removed = toRemove.length;
+    const maxBytes = this.maxBytes();
+    let total = (this.stmtTotal.get() as { total: number }).total;
     while (total > maxBytes) {
-      const batch = db.prepare("SELECT key, size FROM media_cache ORDER BY accessed_at ASC LIMIT 32").all() as { key: string; size: number }[];
+      const batch = this.stmtOldest.all() as { key: string; size: number }[];
       if (!batch.length) break;
+      const victims: string[] = [];
       for (const row of batch) {
         if (total <= maxBytes) break;
-        this.remove(row.key);
+        victims.push(row.key);
         total -= row.size;
-        removed += 1;
       }
+      if (!victims.length) break;
+      for (const file of this.deleteKeysTx(victims)) fs.rmSync(this.absolute(file), { force: true });
+      removed += victims.length;
     }
     if (removed) {
       try {
-        db.pragma("incremental_vacuum(64)");
+        this.options.db.pragma("incremental_vacuum(64)");
       } catch {
         // Not every database uses incremental auto_vacuum; nothing to return then.
       }
@@ -247,8 +371,8 @@ export class MediaCache {
    * whose file is gone. Safe to run while puts are in flight.
    */
   async recover(): Promise<{ tempFiles: number; orphans: number; missing: number }> {
-    const db = this.options.db;
-    const known = new Set((db.prepare("SELECT file FROM media_cache").all() as { file: string }[]).map((row) => row.file));
+    this.flush();
+    const known = new Set((this.stmtAllFiles.all() as { file: string }[]).map((row) => row.file));
     let tempFiles = 0;
     let orphans = 0;
     for (const shard of await fsp.readdir(this.options.dir).catch(() => [] as string[])) {
@@ -270,7 +394,7 @@ export class MediaCache {
     let missing = 0;
     for (const file of known) {
       if (!fs.existsSync(this.absolute(file))) {
-        db.prepare("DELETE FROM media_cache WHERE file = ?").run(file);
+        this.stmtDeleteFile.run(file);
         missing += 1;
       }
     }
@@ -278,17 +402,15 @@ export class MediaCache {
   }
 
   clear(): { entries: number; bytes: number } {
+    this.pendingTouches.clear();
     const before = this.stats();
-    const rows = this.options.db.prepare("SELECT key FROM media_cache").all() as { key: string }[];
-    for (const { key } of rows) this.remove(key);
+    const keys = (this.stmtAllKeys.all() as { key: string }[]).map((row) => row.key);
+    for (const file of this.deleteKeysTx(keys)) fs.rmSync(this.absolute(file), { force: true });
     return { entries: before.entries, bytes: before.bytes };
   }
 
   stats(): CacheStats {
-    const row = this.options.db.prepare("SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM media_cache").get() as {
-      entries: number;
-      bytes: number;
-    };
-    return { entries: row.entries, bytes: row.bytes, hits: this.hits, misses: this.misses, maxBytes: this.options.maxBytes() };
+    const row = this.stmtStats.get() as { entries: number; bytes: number };
+    return { entries: row.entries, bytes: row.bytes, hits: this.hits, misses: this.misses, maxBytes: this.maxBytes() };
   }
 }

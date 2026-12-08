@@ -329,7 +329,7 @@ export function VideoControls({ media, isVideo, fps, durationHint, sprite }: Pro
               style={{
                 width: sprite.meta.thumbWidth * SPRITE_SCALE,
                 height: sprite.meta.thumbHeight * SPRITE_SCALE,
-                backgroundImage: `url("${sprite.url}")`,
+                backgroundImage: `url("${sprite.url.replace(/[\\"\r\n\f]/g, (ch) => `\\${ch.codePointAt(0)!.toString(16)} `)}")`,
                 backgroundSize: `${sprite.meta.cols * sprite.meta.thumbWidth * SPRITE_SCALE}px auto`,
               }}
             />

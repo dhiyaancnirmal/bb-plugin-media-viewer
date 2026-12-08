@@ -97,6 +97,11 @@ export function isMp4Family(file: string): boolean {
   return ["mp4", "m4v", "mov", "m4a"].includes(extensionOf(file));
 }
 
+const positiveSize = (width: number, height: number) =>
+  Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 && width <= 1_000_000 && height <= 1_000_000
+    ? { width, height }
+    : null;
+
 /** Natural size of PNG, JPEG, GIF, WebP and BMP data from its first bytes. */
 export function imageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -104,39 +109,55 @@ export function imageDimensions(bytes: Uint8Array): { width: number; height: num
   const ascii = (offset: number, length: number) => String.fromCharCode(...bytes.subarray(offset, offset + length));
   // PNG: IHDR is always the first chunk.
   if (has(24) && view.getUint32(0) === 0x89504e47 && ascii(12, 4) === "IHDR") {
-    return { width: view.getUint32(16), height: view.getUint32(20) };
+    return positiveSize(view.getUint32(16), view.getUint32(20));
   }
   // GIF
-  if (has(10) && ascii(0, 3) === "GIF") return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
-  // BMP
-  if (has(26) && ascii(0, 2) === "BM") return { width: Math.abs(view.getInt32(18, true)), height: Math.abs(view.getInt32(22, true)) };
+  if (has(10) && ascii(0, 3) === "GIF") return positiveSize(view.getUint16(6, true), view.getUint16(8, true));
+  // BMP (guard Int32 min value -2147483648)
+  if (has(26) && ascii(0, 2) === "BM") {
+    const rawW = view.getInt32(18, true);
+    const rawH = view.getInt32(22, true);
+    if (rawW === -2147483648 || rawH === -2147483648) return null;
+    return positiveSize(Math.abs(rawW), Math.abs(rawH));
+  }
   // WebP: VP8, VP8L and VP8X.
   if (has(30) && ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") {
     const chunk = ascii(12, 4);
-    if (chunk === "VP8 ") return { width: view.getUint16(26, true) & 0x3fff, height: view.getUint16(28, true) & 0x3fff };
+    if (chunk === "VP8 ") return positiveSize(view.getUint16(26, true) & 0x3fff, view.getUint16(28, true) & 0x3fff);
     if (chunk === "VP8L") {
       const bits = view.getUint32(21, true);
-      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+      return positiveSize((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
     }
     if (chunk === "VP8X") {
       const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
       const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
-      return { width, height };
+      return positiveSize(width, height);
     }
   }
   // JPEG: walk segments to the first start-of-frame marker.
   if (has(4) && bytes[0] === 0xff && bytes[1] === 0xd8) {
     let offset = 2;
-    while (offset + 9 < bytes.length) {
+    while (offset + 4 <= bytes.length) {
       if (bytes[offset] !== 0xff) return null;
       const marker = bytes[offset + 1];
       if (marker === 0xff) {
         offset += 1;
         continue;
       }
+      // EOI / SOS: no more frame headers precede image entropy data.
+      if (marker === 0xd9 || marker === 0xda) return null;
+      // Standalone markers without a length field (TEM, RST0..RST7, SOI).
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        offset += 2;
+        continue;
+      }
       const length = view.getUint16(offset + 2);
+      if (length < 2) return null;
       const isFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
-      if (isFrame) return { width: view.getUint16(offset + 7), height: view.getUint16(offset + 5) };
+      if (isFrame) {
+        if (offset + 9 > bytes.length) return null;
+        return positiveSize(view.getUint16(offset + 7), view.getUint16(offset + 5));
+      }
       offset += 2 + length;
     }
   }

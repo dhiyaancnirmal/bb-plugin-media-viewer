@@ -83,6 +83,7 @@ export function planResponse(args: {
     "Accept-Ranges": "bytes",
     ETag: etag,
     "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
     "Cache-Control": args.immutable ? "private, max-age=31536000, immutable" : "private, max-age=60",
     "Content-Type": args.contentType,
   };
