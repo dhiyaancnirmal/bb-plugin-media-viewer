@@ -57,6 +57,7 @@ export const hostContract = defineRpcContract({
           ...stat,
           width: z.number().int().positive().nullable(),
           height: z.number().int().positive().nullable(),
+          spoofed: z.boolean().optional(),
           preview: z
             .object({ base64: safeBase64, mime: safeMime, width: z.number().int().positive().nullable(), height: z.number().int().positive().nullable() })
             .strict()
@@ -80,6 +81,7 @@ export const hostContract = defineRpcContract({
           durationSec: z.number().positive().nullable(),
           fps: z.number().positive().nullable(),
           codec: z.string().max(64).nullable(),
+          spoofed: z.boolean().optional(),
           poster: z.object({ base64: safeBase64, mime: safeMime }).strict().nullable(),
         })
         .strict(),

@@ -15,9 +15,9 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { CACHE_MIGRATIONS, MediaCache, Semaphore, type CacheEntry } from "./cache.ts";
+import { CACHE_MIGRATIONS, MediaCache, QueueBusyError, Semaphore, type CacheEntry } from "./cache.ts";
 import { hostContract, MAX_PREVIEW_BASE64_CHARS, MAX_PREVIEW_BYTES, type HostContract } from "./host-contract.ts";
-import { extensionOf, imageDimensions, isBrowserNativeImage, isMp4Family, mediaKind, mimeType, VARIANTS, wantsPreview, type MediaKind, type Variant } from "./media.ts";
+import { extensionOf, imageDimensions, isBrowserNativeImage, isMp4Family, mediaKind, mimeType, needsConversion, VARIANTS, wantsPreview, type MediaKind, type Variant } from "./media.ts";
 import { ifRangeMatches, noneMatch, planResponse } from "./range.ts";
 import { fetchWithHeaderTimeout, fileStream, guardStream, HostHealth, isLinkDownError, parseContentLength, peekStreamHead, plain, raceBudget, setBounded, TIMED_OUT, TtlCache, withTimeout } from "./resilience.ts";
 import { rpcContract, type MediaItem, type MediaSource, type SiblingStub, type Target } from "./rpc-contract.ts";
@@ -95,6 +95,9 @@ const INGEST_HEADER_TIMEOUT_MS = 5_000;
 const INGEST_IDLE_MS = 15_000;
 const INGEST_TOTAL_TIMEOUT_MS = 120_000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const BUSY = Symbol("BUSY");
+type VariantResult = CacheEntry | typeof BUSY | null;
+const isAbortError = (error: unknown) => (error as { name?: unknown } | null)?.name === "AbortError";
 
 const encodeSegments = (file: string) => file.split("/").filter(Boolean).map(encodeURIComponent).join("/");
 const etagOf = (version: string, variant: Variant) => `"${variant === "original" ? "" : `${variant}-`}${version}"`;
@@ -398,6 +401,7 @@ export default async function plugin(bb: BbPluginApi) {
     handle: Handle,
   ): Promise<z.output<HostContract[M]["output"]> | null> {
     if (health.isWorkerOpen(handle.hostId)) return null;
+    const startedAt = Date.now();
     try {
       const result = (await host.call(method, input, {
         hostId: handle.hostId!,
@@ -410,7 +414,7 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       if (String(error).includes(OUTSIDE_ROOT)) handle.blocked = true;
       else if (isMissingError(error)) handle.missingUntil = Date.now() + MISSING_TTL_MS;
-      else if (!disposed.signal.aborted) health.markWorkerFailure(handle.hostId, error);
+      else if (!disposed.signal.aborted) health.markWorkerFailure(handle.hostId, error, startedAt);
       bb.log.debug(`host worker ${method} on ${handle.hostId} failed, falling back: ${String(error)}`);
       return null;
     }
@@ -458,14 +462,23 @@ export default async function plugin(bb: BbPluginApi) {
     if (handle.probedVersion === version) return probes.get(key) ?? Promise.resolve();
     handle.probedVersion = version;
     const work = (async () => {
-      if (isMp4Family(handle.name) && handle.sizeBytes !== null) {
-        const { fd } = await openRegularFile(file);
-        try {
+      const { fd, stat } = await openRegularFile(file);
+      try {
+        if (stat.size > 0) {
+          const head = await readFdHead(fd, Math.min(stat.size, SNIFF_BYTES)).catch((error: unknown) =>
+            isTransientReadError(error) ? null : Promise.reject(error),
+          );
+          if (head && !resolveSafeMime(head, handle.name).ok) {
+            if (handle.version === version) handle.spoofed = true;
+            return;
+          }
+        }
+        if (isMp4Family(handle.name) && handle.sizeBytes !== null) {
           const layout = await inspectFdMp4(fd, handle.sizeBytes).catch((error: unknown) => (isTransientReadError(error) ? null : Promise.reject(error)));
           if (layout?.isMp4 && handle.version === version) handle.moovAtEnd = layout.moovAtEnd;
-        } finally {
-          await fd.close().catch(() => undefined);
         }
+      } finally {
+        await fd.close().catch(() => undefined);
       }
       if ((await tools()).ffprobe) {
         const probe = await probeVideo(file, { signal: disposed.signal });
@@ -544,6 +557,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (!result) return;
       applyStat(handle, result);
       if (result.unchanged) return;
+      if (result.spoofed) {
+        handle.spoofed = true;
+        return;
+      }
       Object.assign(handle, {
         width: result.width,
         height: result.height,
@@ -567,6 +584,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (!result) return;
     applyStat(handle, result);
     if (result.unchanged) return;
+    if (result.spoofed) {
+      handle.spoofed = true;
+      return;
+    }
     handle.width = result.width ?? result.preview?.width ?? null;
     handle.height = result.height ?? result.preview?.height ?? null;
     if (wantPreview) {
@@ -583,7 +604,7 @@ export default async function plugin(bb: BbPluginApi) {
   function ingest(handle: Handle): Promise<CacheEntry | null> {
     const version = handle.version;
     const expected = handle.sizeBytes;
-    if (handle.isLocal || !version || expected === null || !withinIngestLimit(handle) || health.isLinkDown(handle.hostId) || isMissing(handle)) {
+    if (handle.isLocal || handle.spoofed || !version || expected === null || !withinIngestLimit(handle) || health.isLinkDown(handle.hostId) || isMissing(handle)) {
       return Promise.resolve(null);
     }
     const hit = cached("original", handle);
@@ -596,6 +617,7 @@ export default async function plugin(bb: BbPluginApi) {
         background.run(
           async () => {
             const targetUrl = assertLoopbackUrl(handle.upstreamUrl, bb.server.loopbackBaseUrl);
+            const startedAt = Date.now();
             const stalled = new AbortController();
             const totalTimer = setTimeout(() => stalled.abort(new Error("ingest exceeded total timeout")), INGEST_TOTAL_TIMEOUT_MS);
             const signal = AbortSignal.any([disposed.signal, stalled.signal]);
@@ -603,7 +625,7 @@ export default async function plugin(bb: BbPluginApi) {
               const response = await fetchWithHeaderTimeout(targetUrl, { redirect: "manual" }, INGEST_HEADER_TIMEOUT_MS, signal);
               if (!response.ok || !response.body) {
                 await response.body?.cancel().catch(() => undefined);
-                if (response.status === 504) health.markLinkDown(handle.hostId);
+                if (response.status === 504) health.markLinkDown(handle.hostId, startedAt);
                 throw new Error(`upstream answered ${response.status}`);
               }
               health.markLinkUp(handle.hostId);
@@ -619,8 +641,20 @@ export default async function plugin(bb: BbPluginApi) {
                   fs.createWriteStream(temp, { mode: 0o600 }),
                   { signal },
                 );
-                const { size } = await fsp.stat(temp);
-                if (size !== expected) throw new Error(`size mismatch: expected ${expected}, got ${size}`);
+                const { fd: tempFd, stat: tempStat } = await openRegularFile(temp);
+                try {
+                  if (tempStat.size !== expected) throw new Error(`size mismatch: expected ${expected}, got ${tempStat.size}`);
+                  if (tempStat.size > 0) {
+                    const sniffLen = Math.min(tempStat.size, extensionOf(handle.name) === "svg" ? SVG_SNIFF_BYTES : SNIFF_BYTES);
+                    const verdict = resolveSafeMime(await readFdHead(tempFd, sniffLen), handle.name);
+                    if (!verdict.ok) {
+                      if (handle.version === version) handle.spoofed = true;
+                      throw new Error(verdict.reason);
+                    }
+                  }
+                } finally {
+                  await tempFd.close().catch(() => undefined);
+                }
                 if (remoteReady(handle)) {
                   const check = await callHost(
                     "inspectAndPreview",
@@ -639,12 +673,14 @@ export default async function plugin(bb: BbPluginApi) {
       )
       .then((entry) => {
         ingestFailures.delete(failKey);
-        void afterLocalCopy(handle);
+        if (!handle.spoofed) void afterLocalCopy(handle);
         return entry;
       })
       .catch((error: unknown) => {
         if (!disposed.signal.aborted) {
-          setBounded(ingestFailures, failKey, Date.now() + INGEST_FAIL_TTL_MS, 256);
+          if (!(error instanceof QueueBusyError)) {
+            setBounded(ingestFailures, failKey, Date.now() + INGEST_FAIL_TTL_MS, 256);
+          }
           bb.log.warn(`could not cache ${handle.name}: ${String(error)}`);
         }
         return null;
@@ -665,13 +701,13 @@ export default async function plugin(bb: BbPluginApi) {
     handle: Handle,
     options: { extension: string; mime: string; queue: Semaphore; maxQueue: number; validateOutput?: (size: number) => boolean },
     make: (input: string, output: string) => Promise<boolean>,
-  ): Promise<CacheEntry | null> {
+  ): Promise<VariantResult> {
     const version = handle.version;
     if (!version || handle.spoofed || handle.failedVariants.has(variant)) return Promise.resolve(null);
     const hit = cached(variant, handle);
     if (hit) return Promise.resolve(hit);
     const key = keyFor(variant, handle);
-    const task = async () => {
+    const task = async (): Promise<CacheEntry | null> => {
       const input = await localSource(handle);
       if (!input) return null;
       return cache.put(key, { mime: options.mime, version, extension: options.extension }, async (temp) => {
@@ -690,14 +726,20 @@ export default async function plugin(bb: BbPluginApi) {
     };
     return cache
       .dedupe(`${variant}|${key}|${version}`, () => options.queue.run(task, { signal: disposed.signal, maxQueue: options.maxQueue }))
-      .catch((error: unknown) => {
-        if (handle.version === version && !disposed.signal.aborted) handle.failedVariants.add(variant);
+      .catch((error: unknown): VariantResult => {
+        if (error instanceof QueueBusyError) {
+          bb.log.debug(`${variant} queue busy for ${handle.name}`);
+          return BUSY;
+        }
+        if (handle.version === version && !disposed.signal.aborted && !isAbortError(error)) {
+          handle.failedVariants.add(variant);
+        }
         bb.log.debug(`${variant} for ${handle.name} unavailable: ${String(error)}`);
         return null;
       });
   }
 
-  async function preview(handle: Handle): Promise<CacheEntry | null> {
+  async function preview(handle: Handle): Promise<VariantResult> {
     await refresh(handle).catch(() => undefined);
     if (handle.spoofed || handle.blocked || isMissing(handle) || handle.failedVariants.has("preview") || !wantsPreview(handle.name, handle.sizeBytes)) {
       return null;
@@ -722,32 +764,38 @@ export default async function plugin(bb: BbPluginApi) {
       );
     }
     if (remoteReady(handle) && handle.version && handle.previewAttemptedVersion !== handle.version) {
-      handle.previewAttemptedVersion = handle.version;
-      const result = await conversions
-        .run(
-          () =>
-            callHost(
+      const key = keyFor("preview", handle);
+      return cache
+        .dedupe(`preview|${key}|${handle.version}`, () =>
+          conversions.run(async (): Promise<VariantResult> => {
+            const result = await callHost(
               "inspectAndPreview",
               { path: handle.absPath!, rootDir: handle.root, knownVersion: null, maxDim: config.previewMaxDim, quality: config.previewQuality, wantPreview: true },
               handle,
-            ),
-          { signal: disposed.signal, maxQueue: MAX_CONVERSION_QUEUE },
+            );
+            // Only record attempt/failure when the host answered cleanly — never on transient RPC errors.
+            if (!result) return !handle.blocked && !isMissing(handle) ? BUSY : null;
+            if (!result.unchanged) {
+              applyStat(handle, result);
+              if (result.spoofed) {
+                handle.spoofed = true;
+                return null;
+              }
+              handle.previewAttemptedVersion = result.version;
+              handle.width = result.width;
+              handle.height = result.height;
+              if (result.preview) await storeBase64("preview", handle, result.preview);
+              else handle.failedVariants.add("preview");
+            }
+            return cached("preview", handle);
+          }, { signal: disposed.signal, maxQueue: MAX_CONVERSION_QUEUE }),
         )
-        .catch(() => null);
-      if (result && !result.unchanged) {
-        applyStat(handle, result);
-        handle.previewAttemptedVersion = result.version;
-        handle.width = result.width;
-        handle.height = result.height;
-        if (result.preview) await storeBase64("preview", handle, result.preview);
-        else handle.failedVariants.add("preview");
-      }
-      return cached("preview", handle);
+        .catch((error: unknown): VariantResult => (error instanceof QueueBusyError ? BUSY : null));
     }
     return null;
   }
 
-  async function poster(handle: Handle): Promise<CacheEntry | null> {
+  async function poster(handle: Handle): Promise<VariantResult> {
     await refresh(handle).catch(() => undefined);
     if (handle.spoofed || handle.blocked || isMissing(handle) || handle.failedVariants.has("poster")) return null;
     const hit = cached("poster", handle);
@@ -758,24 +806,31 @@ export default async function plugin(bb: BbPluginApi) {
       );
     }
     if (remoteReady(handle) && (!handle.version || handle.posterAttemptedVersion !== handle.version)) {
-      const result = await conversions
-        .run(() => callHost("probeVideo", { path: handle.absPath!, rootDir: handle.root, knownVersion: null, wantPoster: true }, handle), {
-          signal: disposed.signal,
-          maxQueue: MAX_CONVERSION_QUEUE,
-        })
-        .catch(() => null);
-      if (result && !result.unchanged) {
-        applyStat(handle, result);
-        handle.posterAttemptedVersion = result.version;
-        if (result.poster) await storeBase64("poster", handle, result.poster);
-        else handle.failedVariants.add("poster");
-      }
-      return cached("poster", handle);
+      const key = keyFor("poster", handle);
+      return cache
+        .dedupe(`poster|${key}|${handle.version ?? "unversioned"}`, () =>
+          conversions.run(async (): Promise<VariantResult> => {
+            const result = await callHost("probeVideo", { path: handle.absPath!, rootDir: handle.root, knownVersion: null, wantPoster: true }, handle);
+            if (!result) return !handle.blocked && !isMissing(handle) ? BUSY : null;
+            if (!result.unchanged) {
+              applyStat(handle, result);
+              if (result.spoofed) {
+                handle.spoofed = true;
+                return null;
+              }
+              handle.posterAttemptedVersion = result.version;
+              if (result.poster) await storeBase64("poster", handle, result.poster);
+              else handle.failedVariants.add("poster");
+            }
+            return cached("poster", handle);
+          }, { signal: disposed.signal, maxQueue: MAX_CONVERSION_QUEUE }),
+        )
+        .catch((error: unknown): VariantResult => (error instanceof QueueBusyError ? BUSY : null));
     }
     return null;
   }
 
-  async function faststart(handle: Handle, options: { background: boolean }): Promise<CacheEntry | null> {
+  async function faststart(handle: Handle, options: { background: boolean }): Promise<VariantResult> {
     if (handle.moovAtEnd !== true || !isMp4Family(handle.name) || !withinIngestLimit(handle) || !(await tools()).ffmpeg) return null;
     return generate(
       "faststart",
@@ -791,7 +846,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { cols: SPRITE_COUNT, count: SPRITE_COUNT, thumbWidth: SPRITE_THUMB_WIDTH, thumbHeight };
   }
 
-  async function sprite(handle: Handle): Promise<CacheEntry | null> {
+  async function sprite(handle: Handle): Promise<VariantResult> {
     const { durationSec, width, height } = handle;
     if (!durationSec || !width || !height || !(await tools()).ffmpeg) {
       if (handle.version && handle.probedVersion === handle.version) handle.failedVariants.add("sprite");
@@ -803,17 +858,21 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function canCompat(handle: Handle): Promise<boolean> {
-    if (handle.kind !== "video" || handle.spoofed || !(await tools()).ffmpeg) return false;
+    if (handle.kind !== "video" || handle.spoofed || handle.failedVariants.has("compat") || !(await tools()).ffmpeg) return false;
     return hasLocalSource(handle) || (!handle.isLocal && Boolean(handle.version) && withinIngestLimit(handle));
   }
 
   const isCompatInFlight = (handle: Handle) =>
     Boolean(handle.version && (cache.isInFlight(`compat|${keyFor("compat", handle)}|${handle.version}`) || cache.isInFlight(`ingest|${keyFor("original", handle)}|${handle.version}`)));
 
-  async function compat(handle: Handle): Promise<CacheEntry | null> {
+  const isNonNativePreviewInFlight = (handle: Handle) =>
+    Boolean(handle.kind === "image" && needsConversion(handle.name) && handle.version && cache.isInFlight(`preview|${keyFor("preview", handle)}|${handle.version}`));
+
+  async function compat(handle: Handle): Promise<VariantResult> {
     await refresh(handle).catch(() => undefined);
     if (!(await canCompat(handle))) return null;
     if (!hasLocalSource(handle)) await ingest(handle);
+    if (handle.spoofed) return null;
     return generate("compat", handle, { extension: "mp4", mime: "video/mp4", queue: compatQueue, maxQueue: 8 }, (input, output) =>
       transcodeCompat(input, output, { signal: disposed.signal }),
     );
@@ -846,6 +905,7 @@ export default async function plugin(bb: BbPluginApi) {
     const pending =
       Boolean(handle.refreshing) ||
       isCompatInFlight(handle) ||
+      isNonNativePreviewInFlight(handle) ||
       (handle.kind === "video" && !handle.spoofed && available.ffmpeg && (fastPending || spritePending) && (hasLocalSource(handle) || warming));
     return {
       id: handle.id,
@@ -884,6 +944,7 @@ export default async function plugin(bb: BbPluginApi) {
     const hit = listings.get(key);
     if (hit && Date.now() - hit.at < (hit.failed ? DIRECTORY_FAIL_TTL_MS : DIRECTORY_TTL_MS)) return hit.names;
     if (health.isLinkDown(hostId)) return Promise.resolve([]);
+    const startedAt = Date.now();
     const names = bb.sdk.hosts
       .directory({ hostId, path: folder })
       .then((listing) => {
@@ -891,12 +952,15 @@ export default async function plugin(bb: BbPluginApi) {
         return listing.entries.filter((entry) => entry.kind === "file" && isSafeFileName(entry.name) && mediaKind(entry.name)).map((entry) => entry.name);
       })
       .catch((error: unknown) => {
-        if (isLinkDownError(error)) health.markLinkDown(hostId);
-        setBounded(listings, key, { at: Date.now(), failed: true, names: Promise.resolve([]) }, MAX_LISTINGS);
+        if (isLinkDownError(error)) health.markLinkDown(hostId, startedAt);
+        // Never overwrite a newer listing that started after this stale call timed out.
+        if (listings.get(key)?.names === names) {
+          setBounded(listings, key, { at: Date.now(), failed: true, names: Promise.resolve([]) }, MAX_LISTINGS);
+        }
         bb.log.warn(`could not list media folder: ${String(error)}`);
         return [] as string[];
       });
-    setBounded(listings, key, { at: Date.now(), failed: false, names }, MAX_LISTINGS);
+    setBounded(listings, key, { at: startedAt, failed: false, names }, MAX_LISTINGS);
     return names;
   }
 
@@ -1036,8 +1100,9 @@ export default async function plugin(bb: BbPluginApi) {
         immutable: Boolean(args.v),
       });
       if (!plan.range) return new Response(null, { status: plan.status, headers: plan.headers });
+      const body = fileStream(fd, plan.range, request.signal);
       streaming = true;
-      return new Response(fileStream(fd, plan.range, request.signal), { status: plan.status, headers: plan.headers });
+      return new Response(body, { status: plan.status, headers: plan.headers });
     } finally {
       if (!streaming) await fd.close().catch(() => undefined);
     }
@@ -1062,6 +1127,8 @@ export default async function plugin(bb: BbPluginApi) {
       const value = request.headers.get(name);
       if (value) headers.set(name, value);
     }
+    if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+    const startedAt = Date.now();
     let upstream: Response;
     try {
       upstream = await fetchWithHeaderTimeout(
@@ -1071,13 +1138,13 @@ export default async function plugin(bb: BbPluginApi) {
         AbortSignal.any([request.signal, disposed.signal]),
       );
     } catch (error) {
-      if (!request.signal.aborted && !disposed.signal.aborted && isLinkDownError(error)) health.markLinkDown(handle.hostId);
+      if (!request.signal.aborted && !disposed.signal.aborted && isLinkDownError(error)) health.markLinkDown(handle.hostId, startedAt);
       bb.log.debug(`proxy fetch failed for ${handle.name}: ${String(error)}`);
       return plain(502, "Could not reach the file.");
     }
     if (![200, 206, 416].includes(upstream.status)) {
       await upstream.body?.cancel().catch(() => undefined);
-      if (upstream.status === 504) health.markLinkDown(handle.hostId);
+      if (upstream.status === 504) health.markLinkDown(handle.hostId, startedAt);
       if (upstream.status === 404) handle.missingUntil = Date.now() + MISSING_TTL_MS;
       return plain(upstream.status === 404 ? 404 : upstream.status === 504 ? 504 : 502, `The file could not be read (${upstream.status}).`);
     }
@@ -1101,6 +1168,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (peek.head.byteLength > 0) {
         const verdict = resolveSafeMime(peek.head, handle.name);
         if (!verdict.ok) {
+          if (handle.version) handle.spoofed = true;
           await peek.cancel();
           return plain(415, verdict.reason);
         }
@@ -1185,7 +1253,7 @@ export default async function plugin(bb: BbPluginApi) {
         const raced = await raceBudget(preview(handle), VARIANT_WAIT_MS);
         if (handle.blocked) return plain(403, "This file links outside its folder.");
         if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
-        if (raced === TIMED_OUT) {
+        if (raced === TIMED_OUT || raced === BUSY) {
           return isBrowserNativeImage(handle.name) ? redirectToOriginal(handle, url, true) : plain(503, "Preview is still being prepared.", { "Retry-After": "1" });
         }
         return raced ? serveEntry(request, raced, "preview", v) : redirectToOriginal(handle, url);
@@ -1194,24 +1262,30 @@ export default async function plugin(bb: BbPluginApi) {
         if (handle.kind !== "video") return plain(404, "No poster for this file.");
         const raced = await raceBudget(poster(handle), VARIANT_WAIT_MS);
         if (handle.blocked) return plain(403, "This file links outside its folder.");
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+        if (raced === BUSY) return plain(503, "Poster queue is busy.", { "Retry-After": "1" });
         return raced && raced !== TIMED_OUT ? serveEntry(request, raced, "poster", v) : plain(404, "No poster for this file.");
       }
       case "faststart": {
         await raceBudget(refresh(handle).catch(() => undefined), VARIANT_WAIT_MS);
         if (handle.blocked) return plain(403, "This file links outside its folder.");
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
         const hit = cached("faststart", handle);
         if (hit) return serveEntry(request, hit, "faststart", v);
         const raced = handle.isLocal ? await raceBudget(faststart(handle, { background: false }), VARIANT_WAIT_MS) : null;
+        if (raced === BUSY) return plain(503, "Remux queue is busy.", { "Retry-After": "1" });
         return raced && raced !== TIMED_OUT ? serveEntry(request, raced, "faststart", v) : plain(404, "Not remuxed yet.");
       }
       case "sprite": {
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
         const entry = cached("sprite", handle);
         return entry ? serveEntry(request, entry, "sprite", v) : plain(404, "No sprite yet.");
       }
       case "compat": {
         const raced = await raceBudget(compat(handle), VARIANT_WAIT_MS);
         if (handle.blocked) return plain(403, "This file links outside its folder.");
-        if (raced === TIMED_OUT) return plain(503, "Transcoding in progress.", { "Retry-After": "1" });
+        if (handle.spoofed) return plain(415, "Refused disguised active or executable content.");
+        if (raced === TIMED_OUT || raced === BUSY) return plain(503, "Transcoding in progress.", { "Retry-After": "1" });
         return raced ? serveEntry(request, raced, "compat", v) : plain(404, "This video cannot be converted here.");
       }
     }

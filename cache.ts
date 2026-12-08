@@ -46,13 +46,20 @@ const TMP_MARKER = ".tmp-";
 const TEMP_GRACE_MS = 15 * 60 * 1000;
 const MAX_PENDING_TOUCHES = 512;
 
+export class QueueBusyError extends Error {
+  constructor(message = "Conversion queue is busy.") {
+    super(message);
+    this.name = "QueueBusyError";
+  }
+}
+
 export type SemaphoreRunOptions = {
   signal?: AbortSignal;
   /** Reject immediately if this many callers are already waiting in line. */
   maxQueue?: number;
 };
 
-/** Counting semaphore: at most `limit` tasks run at once; queued waiters honor abort and queue bounds. */
+/** Counting semaphore: at most `limit` tasks run at once; hands slots directly to waiters to avoid microtask races. */
 export class Semaphore {
   private active = 0;
   private readonly queue: Array<() => void> = [];
@@ -68,14 +75,17 @@ export class Semaphore {
     if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
     if (this.active >= this.limit) {
       if (maxQueue !== undefined && this.queue.length >= maxQueue) {
-        throw new Error("Conversion queue is busy.");
+        throw new QueueBusyError();
       }
       await new Promise<void>((resolve, reject) => {
+        let woken = false;
         const wake = () => {
+          woken = true;
           signal?.removeEventListener("abort", onAbort);
           resolve();
         };
         const onAbort = () => {
+          if (woken) return;
           const index = this.queue.indexOf(wake);
           if (index >= 0) this.queue.splice(index, 1);
           reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
@@ -83,13 +93,17 @@ export class Semaphore {
         this.queue.push(wake);
         signal?.addEventListener("abort", onAbort, { once: true });
       });
+    } else {
+      this.active += 1;
     }
-    this.active += 1;
     try {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
       return await task();
     } finally {
-      this.active -= 1;
-      this.queue.shift()?.();
+      // Transfer our slot directly to the next queued waiter so `active` never dips and lets a newcomer exceed `limit`.
+      const next = this.queue.shift();
+      if (next) next();
+      else this.active -= 1;
     }
   }
 

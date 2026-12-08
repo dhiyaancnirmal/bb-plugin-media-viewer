@@ -55,7 +55,7 @@ export default experimental_defineHostEntry({
         await fd.close().catch(() => undefined);
       }
       if (head && !resolveSafeMime(head, file).ok) {
-        return { unchanged: false as const, ...stat, width: null, height: null, preview: null };
+        return { unchanged: false as const, ...stat, width: null, height: null, spoofed: true, preview: null };
       }
       const signal = either(context.signal, context.lifecycle.signal);
       let natural = head ? imageDimensions(head) : null;
@@ -79,7 +79,7 @@ export default experimental_defineHostEntry({
           )
           .catch(() => null);
       }
-      return { unchanged: false as const, ...stat, width: natural?.width ?? null, height: natural?.height ?? null, preview };
+      return { unchanged: false as const, ...stat, width: natural?.width ?? null, height: natural?.height ?? null, spoofed: false, preview };
     },
 
     async probeVideo({ path: file, rootDir, knownVersion, wantPoster }, context) {
@@ -100,7 +100,7 @@ export default experimental_defineHostEntry({
         await fd.close().catch(() => undefined);
       }
       if (head && !resolveSafeMime(head, file).ok) {
-        return { unchanged: false as const, ...stat, moovAtEnd: null, width: null, height: null, durationSec: null, fps: null, codec: null, poster: null };
+        return { unchanged: false as const, ...stat, moovAtEnd: null, width: null, height: null, durationSec: null, fps: null, codec: null, spoofed: true, poster: null };
       }
       const tools = await detectTools();
       const signal = either(context.signal, context.lifecycle.signal);
@@ -128,6 +128,7 @@ export default experimental_defineHostEntry({
         durationSec: probe?.durationSec ?? null,
         fps: probe?.fps ?? null,
         codec: probe?.codec ?? null,
+        spoofed: false,
         poster,
       };
     },

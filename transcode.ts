@@ -20,6 +20,11 @@ export const TIMEOUTS = { probe: 5_000, preview: 15_000, poster: 15_000, faststa
 /** Per-allocation cap passed to ffmpeg (`-max_alloc`) to guard against malformed inputs. */
 const FF_MAX_ALLOC = String(128 * 1024 * 1024);
 
+/** Explicit demuxer allowlist: blocks local playlist/script demuxers (hls, concat, sdp) that can read arbitrary files. */
+export const FF_FORMAT_WHITELIST =
+  "mov,mp4,m4a,3gp,3g2,mj2,m4v,matroska,webm,avi,ogg,mp3,aac,wav,flac,image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,gif,gif_pipe,ico";
+const FF_SAFE_INPUT = ["-protocol_whitelist", "file", "-format_whitelist", FF_FORMAT_WHITELIST] as const;
+
 const MAGICK_LIMITS = [
   "-limit", "memory", "256MiB",
   "-limit", "map", "512MiB",
@@ -114,7 +119,7 @@ export async function imageSize(input: string, tools: Tools, signal?: AbortSigna
     if (tools.ffprobe) {
       const { stdout } = await run(
         "ffprobe",
-        ["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", ffInput(input)],
+        ["-v", "error", ...FF_SAFE_INPUT, "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", ffInput(input)],
         { timeoutMs: TIMEOUTS.probe, signal },
       );
       const [width, height] = stdout.trim().split("\n")[0].split("x").map(Number);
@@ -167,7 +172,7 @@ export async function makeImagePreview(
       "ffmpeg",
       "ffmpeg",
       [
-        ...FF, "-protocol_whitelist", "file", "-threads", "2", "-an", "-sn", "-dn", ...demux,
+        ...FF, ...FF_SAFE_INPUT, "-threads", "2", "-an", "-sn", "-dn", ...demux,
         "-i", ffInput(input),
         "-filter_threads", "1", "-frames:v", "1",
         "-vf", `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`,
@@ -199,7 +204,7 @@ export async function probeVideo(input: string, options: { signal?: AbortSignal 
     const { stdout } = await run(
       "ffprobe",
       [
-        "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+        "-v", "error", ...FF_SAFE_INPUT, "-select_streams", "v:0",
         "-show_entries", "stream=width,height,codec_name,avg_frame_rate,r_frame_rate:format=duration",
         "-of", "json", ffInput(input),
       ],
@@ -236,7 +241,7 @@ export async function extractPoster(input: string, output: string, options: { si
     await run(
       "ffmpeg",
       [
-        ...FF, "-protocol_whitelist", "file", "-threads", "2", "-an", "-sn", "-dn",
+        ...FF, ...FF_SAFE_INPUT, "-threads", "2", "-an", "-sn", "-dn",
         "-i", ffInput(input),
         "-filter_threads", "1", "-frames:v", "1",
         "-vf", "scale='min(960,iw)':-2",
@@ -256,7 +261,7 @@ export async function remuxFaststart(input: string, output: string, options: { s
   try {
     await run(
       "ffmpeg",
-      [...FF, "-protocol_whitelist", "file", "-i", ffInput(input), "-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", ffInput(output)],
+      [...FF, ...FF_SAFE_INPUT, "-i", ffInput(input), "-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", ffInput(output)],
       { timeoutMs: TIMEOUTS.faststart, signal: options.signal },
     );
     return nonEmpty(output);
@@ -299,7 +304,7 @@ export async function makeSprite(
       const filters: string[] = [];
       for (let j = 0; j < count; j++) {
         const at = ((start + j + 0.5) / SPRITE_COUNT) * durationSec;
-        args.push("-protocol_whitelist", "file", "-noaccurate_seek", "-threads", "1", "-an", "-sn", "-dn", "-ss", at.toFixed(3), "-i", ffInput(input));
+        args.push(...FF_SAFE_INPUT, "-noaccurate_seek", "-threads", "1", "-an", "-sn", "-dn", "-ss", at.toFixed(3), "-i", ffInput(input));
         filters.push(`[${j}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${SPRITE_THUMB_WIDTH}:${thumbHeight},setsar=1[f${j}]`);
       }
       const labels = Array.from({ length: count }, (_, j) => `[f${j}]`).join("");
@@ -313,7 +318,7 @@ export async function makeSprite(
     const remaining = deadline - Date.now();
     if (remaining <= 0 || signal?.aborted) return null;
     const stitchArgs: string[] = [...FF];
-    for (const strip of strips) stitchArgs.push("-protocol_whitelist", "file", "-i", ffInput(strip));
+    for (const strip of strips) stitchArgs.push(...FF_SAFE_INPUT, "-i", ffInput(strip));
     const labels = strips.map((_, index) => `[${index}:v]`).join("");
     stitchArgs.push(
       "-filter_threads", "1", "-threads", "1",
@@ -337,7 +342,7 @@ export async function transcodeCompat(input: string, output: string, options: { 
     await run(
       "ffmpeg",
       [
-        ...FF, "-protocol_whitelist", "file", "-threads", "2", "-i", ffInput(input),
+        ...FF, ...FF_SAFE_INPUT, "-threads", "2", "-i", ffInput(input),
         "-map", "0:v:0", "-map", "0:a:0?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
         "-vf", "scale='trunc(iw/2)*2':'trunc(ih/2)*2'",

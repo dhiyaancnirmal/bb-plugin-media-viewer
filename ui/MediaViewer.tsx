@@ -2,7 +2,7 @@
 // toolbar, zoomable stage, playback controls, filmstrip and shortcuts.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { clock, mediaKind } from "../media.ts";
+import { clock, mediaKind, needsConversion } from "../media.ts";
 import type { Target } from "../server.ts";
 import { absolute, canvasFrom, copyPixels, useLocalFlag, useViewerData, type MediaItem, type MediaSource, type SiblingStub } from "./hooks.ts";
 import { InfoPopover } from "./InfoPopover.tsx";
@@ -237,29 +237,45 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
   };
   const onScale = useCallback((scale: number) => upgradeCheck.current(scale), []);
 
-  const [compatWaiting, setCompatWaiting] = useState(false);
-  const [compatRetry, setCompatRetry] = useState(0);
+  const [variantWaiting, setVariantWaiting] = useState(false);
+  const [variantRetry, setVariantRetry] = useState(0);
+  const isWaitableCompat = candidate?.label === "Converted for this browser";
+  const isWaitablePreview = candidate?.label === "Preview" && Boolean(item && needsConversion(item.name));
+
+  const advanceCandidate = useCallback(() => {
+    setAttempt((previous) => {
+      const base = previous.key === itemKey ? previous : { key: itemKey, index: 0, failed: false };
+      return base.index + 1 < sources.length ? { ...base, index: base.index + 1 } : { ...base, failed: true };
+    });
+  }, [itemKey, sources.length]);
 
   useEffect(() => {
-    setCompatWaiting(false);
-    setCompatRetry(0);
+    setVariantWaiting(false);
+    setVariantRetry(0);
   }, [itemKey, current.index]);
 
-  // Once a background compat transcode finishes (`pending` clears), retry the media element.
+  // Once a background compat transcode or non-native preview finishes (or polling stops), retry once or advance.
   useEffect(() => {
-    if (!compatWaiting || !item || item.pending) return;
-    setCompatWaiting(false);
-    setCompatRetry((count) => count + 1);
-  }, [compatWaiting, item]);
+    if (!variantWaiting || !item || item.pending) return;
+    setVariantWaiting(false);
+    const stillAvailable = isWaitableCompat ? Boolean(item.urls.compat) : isWaitablePreview ? Boolean(item.urls.preview) : false;
+    if (stillAvailable) setVariantRetry((count) => count + 1);
+    else advanceCandidate();
+  }, [variantWaiting, item, isWaitableCompat, isWaitablePreview, advanceCandidate]);
 
   const fail = useCallback(async () => {
     if (!item) return;
-    // Background compat transcodes return 503 while running so HTTP handlers stay sub-second;
-    // refresh status once and wait for `pending` to clear before falling through to direct.
-    if (candidate?.label === "Converted for this browser" && compatRetry === 0) {
+    // Background compat transcodes and HEIC/TIFF previews return 503 while running so HTTP handlers stay sub-second;
+    // check status once: wait while `pending`, or retry immediately if the job finished right before `pollStatus()`.
+    if ((isWaitableCompat || isWaitablePreview) && variantRetry === 0) {
       const latest = await data.pollStatus();
       if (latest?.pending) {
-        setCompatWaiting(true);
+        setVariantWaiting(true);
+        return;
+      }
+      const stillAvailable = latest ? (isWaitableCompat ? Boolean(latest.urls.compat) : Boolean(latest.urls.preview)) : false;
+      if (stillAvailable) {
+        setVariantRetry(1);
         return;
       }
     }
@@ -268,11 +284,8 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
       recovered.current = itemKey;
       if (await data.recover()) return;
     }
-    setAttempt((previous) => {
-      const base = previous.key === itemKey ? previous : { key: itemKey, index: 0, failed: false };
-      return base.index + 1 < sources.length ? { ...base, index: base.index + 1 } : { ...base, failed: true };
-    });
-  }, [item, itemKey, candidate?.label, compatRetry, sources.length, data]);
+    advanceCandidate();
+  }, [item, itemKey, isWaitableCompat, isWaitablePreview, variantRetry, data, advanceCandidate]);
 
   const onMediaElement = useCallback((element: HTMLMediaElement | null) => setMedia(element), []);
 
@@ -378,7 +391,8 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
 
   const stageLabel = `${data.name}. Drag to pan, pinch or Ctrl+scroll to zoom, double-click to toggle fit.`;
   const spriteInfo = item?.urls.sprite && item.spriteMeta ? { url: absolute(item.urls.sprite), meta: item.spriteMeta } : null;
-  const transcoding = candidate?.label === "Converted for this browser" && !ready;
+  const transcoding = isWaitableCompat && !ready;
+  const preparingPreview = isWaitablePreview && variantWaiting;
 
   let body: ReactNode;
   if (data.error) {
@@ -429,36 +443,41 @@ export function MediaViewer({ source, path, inline, options, onOpenInPanel, onUs
         scaleLabel={scaleLabel}
         onScale={onScale}
         overlay={
-          !item || (!layoutSize && !ready) || transcoding ? (
+          !item || (!layoutSize && !ready) || transcoding || preparingPreview ? (
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground" role="status">
               <Spinner className="size-4" />
               {transcoding ? <span className="rounded bg-background/80 px-2 py-1">Transcoding for browser playback…</span> : null}
+              {preparingPreview ? <span className="rounded bg-background/80 px-2 py-1">Preparing preview…</span> : null}
             </div>
           ) : null
         }
       >
         {item && display ? (
           kind === "image" ? (
-            <>
-              {!ready && upgraded?.key !== itemKey ? <div className="absolute inset-0 bg-muted motion-safe:animate-pulse" /> : null}
-              <img
-                key={item.id}
-                src={display}
-                alt={item.name}
-                draggable={false}
-                decoding="async"
-                className={`relative block size-full select-none ${layoutSize ? "max-w-none" : "object-scale-down"}`}
-                onLoad={(event) => {
-                  const element = event.currentTarget;
-                  setLoadedSize({ src: display, size: { width: element.naturalWidth, height: element.naturalHeight } });
-                  setReadySrc(display);
-                }}
-                onError={() => void fail()}
-              />
-            </>
-          ) : compatWaiting ? null : (
+            variantWaiting ? (
+              <div className="absolute inset-0 bg-muted motion-safe:animate-pulse" />
+            ) : (
+              <>
+                {!ready && upgraded?.key !== itemKey ? <div className="absolute inset-0 bg-muted motion-safe:animate-pulse" /> : null}
+                <img
+                  key={`${item.id}:${variantRetry}`}
+                  src={display}
+                  alt={item.name}
+                  draggable={false}
+                  decoding="async"
+                  className={`relative block size-full select-none ${layoutSize ? "max-w-none" : "object-scale-down"}`}
+                  onLoad={(event) => {
+                    const element = event.currentTarget;
+                    setLoadedSize({ src: display, size: { width: element.naturalWidth, height: element.naturalHeight } });
+                    setReadySrc(display);
+                  }}
+                  onError={() => void fail()}
+                />
+              </>
+            )
+          ) : variantWaiting ? null : (
             <MediaElement
-              key={`${item.id}:${display}:${compatRetry}`}
+              key={`${item.id}:${display}:${variantRetry}`}
               kind="video"
               src={display}
               poster={item.urls.poster ? absolute(item.urls.poster) : undefined}

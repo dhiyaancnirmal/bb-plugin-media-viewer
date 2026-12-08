@@ -216,15 +216,20 @@ export function useViewerData(source: MediaSource | null, initialPath: string, o
     }
   }, [rpc, stableSource, item, path]);
 
-  // Pick up a sprite, faststart or compat copy that finishes after the first response.
+  // Pick up a sprite, faststart, non-native preview or compat copy that finishes after the first response.
   useEffect(() => {
     if (!item?.pending || !stableSource) return;
     let polls = 0;
     const id = item.id;
     const key = cacheKey(stableSource, path);
+    const stopPending = () => {
+      clearInterval(timer);
+      // Clear local `pending` when polling hits its limit or errors out so waiting viewers never spin forever.
+      setItem((current) => (current?.id === id && current.pending ? { ...current, pending: false } : current));
+    };
     const timer = setInterval(() => {
       if (++polls > POLL_LIMIT) {
-        clearInterval(timer);
+        stopPending();
         return;
       }
       rpc.call("status", { id }).then(
@@ -233,9 +238,7 @@ export function useViewerData(source: MediaSource | null, initialPath: string, o
           setItem((current) => (current?.id === id ? next : current));
           if (!next.pending) clearInterval(timer);
         },
-        () => {
-          clearInterval(timer);
-        },
+        stopPending,
       );
     }, POLL_MS);
     return () => {

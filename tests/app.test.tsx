@@ -261,6 +261,160 @@ describe("::media directive", () => {
       view.unmount();
     }
   });
+
+  it("waits with spinner and retries non-native HEIC preview after 503 instead of showing raw bytes (P1-1)", async () => {
+    const heic = item("photo.heic", {
+      width: null,
+      height: null,
+      pending: false,
+      urls: {
+        original: url("photoheicxxxxxxxxxxxxx", "original"),
+        preview: url("photoheicxxxxxxxxxxxxx", "preview"),
+        faststart: null,
+        poster: null,
+        sprite: null,
+        compat: null,
+        direct: "/api/v1/hosts/h/files/photo.heic",
+      },
+    });
+    let statusCalls = 0;
+    const { view } = await openPanel(
+      {
+        resolvePrimary: async () => ({ item: heic }),
+        listSiblings: async () => ({ items: [{ id: heic.id, name: heic.name, kind: "image", path: "heic/photo.heic", target: null, previewUrl: heic.urls.preview, originalUrl: heic.urls.original }], index: 0 }),
+        status: async () => {
+          statusCalls += 1;
+          return { item: { ...heic, pending: statusCalls === 1 } };
+        },
+      },
+      "heic/photo.heic",
+    );
+    const panel = within(view.container);
+    try {
+      const img1 = await panel.findByRole("img", { name: "photo.heic" });
+      expect(img1.getAttribute("src")).toContain("variant=preview");
+      fireEvent.error(img1);
+      await waitFor(() => expect(panel.getByText("Preparing preview…")).toBeTruthy());
+      expect(panel.queryByRole("img", { name: "photo.heic" })).toBeNull();
+      const img2 = await panel.findByRole("img", { name: "photo.heic" }, { timeout: 5_000 });
+      expect(statusCalls).toBeGreaterThanOrEqual(2);
+      expect(img2.getAttribute("src")).toContain("variant=preview");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("retries just-finished compat immediately when pollStatus sees pending=false (P1-5)", async () => {
+    const mkv = item("instant.mkv", {
+      kind: "video",
+      width: 320,
+      height: 180,
+      pending: false,
+      urls: {
+        original: url("instantmkvxxxxxxxxxxxx", "original"),
+        preview: null,
+        faststart: null,
+        poster: null,
+        sprite: null,
+        compat: url("instantmkvxxxxxxxxxxxx", "compat"),
+        direct: "/api/v1/hosts/h/files/instant.mkv",
+      },
+    });
+    let statusCalls = 0;
+    const { view } = await openPanel(
+      {
+        resolvePrimary: async () => ({ item: mkv }),
+        listSiblings: async () => ({ items: [{ id: mkv.id, name: mkv.name, kind: "video", path: "instant/instant.mkv", target: null, previewUrl: null, originalUrl: mkv.urls.original }], index: 0 }),
+        status: async () => {
+          statusCalls += 1;
+          return { item: { ...mkv, pending: false } };
+        },
+      },
+      "instant/instant.mkv",
+    );
+    try {
+      const v1 = await waitFor(() => {
+        const el = view.container.querySelector("video");
+        if (!el) throw new Error("wait");
+        return el;
+      });
+      fireEvent.error(v1);
+      const vCompat1 = await waitFor(() => {
+        const el = view.container.querySelector("video");
+        expect(el?.getAttribute("src")).toContain("variant=compat");
+        return el!;
+      });
+      fireEvent.error(vCompat1);
+      await waitFor(() => expect(statusCalls).toBe(1));
+      await waitFor(() => {
+        const el = view.container.querySelector("video");
+        expect(el).not.toBe(vCompat1);
+        expect(el?.getAttribute("src")).toContain("variant=compat");
+      });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("exits compat waiting spinner and advances when status polling errors (P1-5)", async () => {
+    const mkv = item("race.mkv", {
+      kind: "video",
+      width: 320,
+      height: 180,
+      pending: false,
+      urls: {
+        original: url("racemkvxxxxxxxxxxxxxxx", "original"),
+        preview: null,
+        faststart: null,
+        poster: null,
+        sprite: null,
+        compat: url("racemkvxxxxxxxxxxxxxxx", "compat"),
+        direct: "/api/v1/hosts/h/files/race.mkv",
+      },
+    });
+    let statusCalls = 0;
+    const { view } = await openPanel(
+      {
+        resolvePrimary: async () => ({ item: mkv }),
+        listSiblings: async () => ({ items: [{ id: mkv.id, name: mkv.name, kind: "video", path: "race/race.mkv", target: null, previewUrl: null, originalUrl: mkv.urls.original }], index: 0 }),
+        status: async () => {
+          statusCalls += 1;
+          if (statusCalls === 1) return { item: { ...mkv, pending: true } };
+          throw new Error("temporary status error");
+        },
+      },
+      "race/race.mkv",
+    );
+    try {
+      const v1 = await waitFor(() => {
+        const el = view.container.querySelector("video");
+        if (!el) throw new Error("wait");
+        return el;
+      });
+      fireEvent.error(v1);
+      const vCompat = await waitFor(() => {
+        const el = view.container.querySelector("video");
+        expect(el?.getAttribute("src")).toContain("variant=compat");
+        return el!;
+      });
+      fireEvent.error(vCompat);
+      await waitFor(() => expect(statusCalls).toBe(1));
+      // Second poll throws -> must exit waiting spinner and remount compat once instead of hanging forever.
+      await waitFor(
+        () => {
+          expect(statusCalls).toBeGreaterThanOrEqual(2);
+          const el = view.container.querySelector("video");
+          expect(el?.getAttribute("src")).toContain("variant=compat");
+        },
+        { timeout: 5_000 },
+      );
+      // If retry also errors, advances cleanly to direct fallback.
+      fireEvent.error(view.container.querySelector("video")!);
+      await waitFor(() => expect(view.container.querySelector("video")?.getAttribute("src")).toContain("/api/v1/hosts/h/files/race.mkv"));
+    } finally {
+      view.unmount();
+    }
+  });
 });
 
 describe("scrub bar", () => {

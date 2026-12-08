@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { createFakePluginHost, type ExperimentalFakeHostRpcCall, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { Semaphore } from "../cache.ts";
+import { QueueBusyError, Semaphore } from "../cache.ts";
+import { fileStream, HostHealth } from "../resilience.ts";
 import plugin, { type MediaItem, type SiblingStub } from "../server.ts";
 import * as transcode from "../transcode.ts";
 import { endMoovVideo, hasFfmpeg, png } from "./fixtures.ts";
@@ -316,6 +317,264 @@ describe("latency budgets, circuit breakers and zero errors", () => {
     expect(await after).toBe("after");
     expect(abortedRan).toBe(false);
     expect(sem.pending).toBe(0);
+  });
+
+  it("Semaphore transfers slots atomically without microtask limit violations or running aborted woken waiters (P1-9)", async () => {
+    const sem = new Semaphore(1);
+    let active = 0;
+    let peak = 0;
+    let releaseFirst!: () => void;
+    const first = sem.run(async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise<void>((resolve) => (releaseFirst = resolve));
+      active -= 1;
+    });
+    const abortedAfterWake = new AbortController();
+    let abortedWaiterRan = false;
+    const second = sem.run(
+      async () => {
+        abortedWaiterRan = true;
+      },
+      { signal: abortedAfterWake.signal },
+    );
+    const third = sem.run(async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await Promise.resolve();
+      active -= 1;
+      return "third";
+    });
+    // Schedule abort + newcomer strictly between `first`'s `finally` calling `wake()` (woken = true)
+    // and `second`'s resumption microtask:
+    //   releaseFirst() -> job A (`first` returns -> queues B1 `sem.run` finally)
+    //   queueMicrotask  -> job A2 (runs after A, queues X right behind B1)
+    //   B1 calls wake() -> queues C (`second` continuation) right behind X
+    //   X runs while `second` owns the transferred slot but has not resumed yet.
+    let pendingAtHandoff = -1;
+    let newcomer!: Promise<string>;
+    releaseFirst();
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        pendingAtHandoff = sem.pending; // second (transferred active) + third (queued) === 2
+        abortedAfterWake.abort(new DOMException("aborted after wake", "AbortError"));
+        newcomer = sem.run(async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await Promise.resolve();
+          active -= 1;
+          return "newcomer";
+        });
+      });
+    });
+    await first;
+    await expect(second).rejects.toThrow(/aborted after wake/);
+    expect(await Promise.all([third, newcomer])).toEqual(["third", "newcomer"]);
+    expect(pendingAtHandoff).toBe(2);
+    expect(abortedWaiterRan).toBe(false);
+    expect(peak).toBe(1);
+    expect(sem.pending).toBe(0);
+  });
+
+  it("Semaphore throws QueueBusyError on overflow, never poisoning failedVariants (P1-2)", async () => {
+    const sem = new Semaphore(1);
+    let release!: () => void;
+    const hold = sem.run(() => new Promise<void>((resolve) => (release = resolve)));
+    await expect(sem.run(async () => "x", { maxQueue: 0 })).rejects.toBeInstanceOf(QueueBusyError);
+    release();
+    await hold;
+
+    // Also verify failed compat clears urls.compat in canCompat(), while QueueBusyError keeps it retryable.
+    vi.mocked(transcode.detectTools).mockImplementation(async () => ({ ...transcode.NO_TOOLS, ffmpeg: true }));
+    vi.mocked(transcode.transcodeCompat).mockResolvedValueOnce(false);
+    const clip = path.join(storage, "shots", "fail-compat.mp4");
+    fs.writeFileSync(clip, Buffer.alloc(512, 4));
+    const harness = await load();
+    try {
+      const item = ((await harness.callRpc("resolvePrimary", { source: storageSource, path: "shots/fail-compat.mp4" })) as { item: MediaItem }).item;
+      expect(item.urls.compat).toContain("variant=compat");
+      expect((await harness.fetchHttp("GET", route(item.urls.compat!))).status).toBe(404);
+      const after = ((await harness.callRpc("status", { id: item.id })) as { item: MediaItem }).item;
+      expect(after.urls.compat).toBeNull();
+    } finally {
+      fs.rmSync(clip, { force: true });
+    }
+  });
+
+  it("tracks slow non-native TIFF preview in buildItem().pending and returns 503 Retry-After until ready (P1-1)", async () => {
+    vi.mocked(transcode.detectTools).mockImplementation(async () => ({ ...transcode.NO_TOOLS, sips: true }));
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => (finish = resolve));
+    vi.mocked(transcode.makeImagePreview).mockImplementationOnce(async (_input, output) => {
+      await gate;
+      fs.writeFileSync(output, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+      return { tool: "mock" };
+    });
+    const tiff = path.join(storage, "shots", "slow.tiff");
+    fs.writeFileSync(tiff, Buffer.alloc(1024));
+    const harness = await load();
+    try {
+      const item = ((await harness.callRpc("resolvePrimary", { source: storageSource, path: "shots/slow.tiff" })) as { item: MediaItem }).item;
+      const pendingRes = await harness.fetchHttp("GET", route(item.urls.preview!));
+      expect(pendingRes.status).toBe(503);
+      expect(pendingRes.headers.get("retry-after")).toBe("1");
+      const mid = ((await harness.callRpc("status", { id: item.id })) as { item: MediaItem }).item;
+      expect(mid.pending).toBe(true);
+      finish();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const done = ((await harness.callRpc("status", { id: item.id })) as { item: MediaItem }).item;
+      expect(done.pending).toBe(false);
+      expect((await harness.fetchHttp("GET", route(item.urls.preview!))).status).toBe(200);
+    } finally {
+      fs.rmSync(tiff, { force: true });
+    }
+  });
+
+  it("ignores stale listFolder 504 rejections after a newer listing succeeds and protects HostHealth (P1-3)", async () => {
+    const health = new HostHealth(15_000, 3);
+    health.markLinkUp("h1", 2000);
+    health.markLinkDown("h1", 1000); // started before recovery
+    expect(health.isLinkDown("h1")).toBe(false);
+    health.markLinkDown("h1", 2500); // started after recovery
+    expect(health.isLinkDown("h1")).toBe(true);
+
+    let failStale!: (err: Error) => void;
+    let callNum = 0;
+    const harness = await load({
+      directory: () => {
+        callNum += 1;
+        if (callNum === 1) return new Promise((_resolve, reject) => (failStale = reject));
+        return Promise.resolve({ entries: [{ name: "big.png", kind: "file" }, { name: "fresh.png", kind: "file" }] });
+      },
+    });
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(1_000);
+    const first = (await harness.callRpc("listSiblings", { source: storageSource, path: "shots/big.png" })) as { items: SiblingStub[] };
+    expect(first.items.map((e) => e.name)).toEqual(["big.png"]);
+    // Advance past DIRECTORY_TTL_MS (10s); second listing succeeds cleanly.
+    nowSpy.mockReturnValue(15_000);
+    const second = (await harness.callRpc("listSiblings", { source: storageSource, path: "shots/big.png" })) as { items: SiblingStub[] };
+    expect(second.items.map((e) => e.name)).toEqual(["big.png", "fresh.png"]);
+    // Stale first listing now rejects with HTTP 504 — must NOT clobber cached fresh listing or trip linkCooldown.
+    nowSpy.mockReturnValue(16_000);
+    failStale(new Error("HTTP 504: Timed out waiting for command result"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const third = (await harness.callRpc("listSiblings", { source: storageSource, path: "shots/big.png" })) as { items: SiblingStub[] };
+    expect(third.items.map((e) => e.name)).toEqual(["big.png", "fresh.png"]);
+    expect(callNum).toBe(2);
+  });
+
+  it("errors pending ReadableStream readers when fileStream AbortSignal fires without reader.cancel() (P1-4)", async () => {
+    const file = path.join(storage, "shots", "abort-read.bin");
+    fs.writeFileSync(file, Buffer.alloc(512 * 1024, 9));
+    const fd = await fs.promises.open(file, "r");
+    const ac = new AbortController();
+    const stream = fileStream(fd, { start: 0, end: 512 * 1024 - 1 }, ac.signal);
+    const reader = stream.getReader();
+    ac.abort(new Error("client disconnected"));
+    await expect(
+      Promise.race([
+        (async () => {
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) return "done";
+          }
+        })(),
+        new Promise((_resolve, reject) => setTimeout(() => reject(new Error("reader hung")), 500)),
+      ]),
+    ).rejects.toThrow(/client disconnected/);
+    fs.rmSync(file, { force: true });
+  });
+
+  it("returns 503/temp-307 on real conversion queue overflow and transient host errors without poisoning state (P1-2)", async () => {
+    // Part A: Saturate local conversions semaphore (3 active + 24 queued = 27) and assert the 28th/29th hit QueueBusyError cleanly.
+    vi.mocked(transcode.detectTools).mockImplementation(async () => ({ ...transcode.NO_TOOLS, sips: true }));
+    let unblock!: () => void;
+    const gate = new Promise<void>((resolve) => (unblock = resolve));
+    let blocking = true;
+    vi.mocked(transcode.makeImagePreview).mockImplementation(async (_input, output) => {
+      if (blocking) await gate;
+      fs.writeFileSync(output, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+      return { tool: "mock" };
+    });
+    const created: string[] = [];
+    const jpegBuf = Buffer.alloc(300 * 1024, 0x11);
+    try {
+      const localHarness = await load();
+      const fillerUrls: string[] = [];
+      for (let i = 0; i < 27; i += 1) {
+        const name = `sat-${i}.png`;
+        const full = path.join(storage, "shots", name);
+        fs.writeFileSync(full, png(100, 100, 300 * 1024));
+        created.push(full);
+        const item = ((await localHarness.callRpc("resolvePrimary", { source: storageSource, path: `shots/${name}` })) as { item: MediaItem }).item;
+        fillerUrls.push(item.urls.preview!);
+      }
+      const extraPng = path.join(storage, "shots", "sat-over.png");
+      const extraTiff = path.join(storage, "shots", "sat-over.tiff");
+      fs.writeFileSync(extraPng, png(100, 100, 300 * 1024));
+      fs.writeFileSync(extraTiff, jpegBuf);
+      created.push(extraPng, extraTiff);
+      const overPng = ((await localHarness.callRpc("resolvePrimary", { source: storageSource, path: "shots/sat-over.png" })) as { item: MediaItem }).item;
+      const overTiff = ((await localHarness.callRpc("resolvePrimary", { source: storageSource, path: "shots/sat-over.tiff" })) as { item: MediaItem }).item;
+
+      // Launch 27 blocked conversions so all 3 active slots + all 24 queue slots are occupied.
+      const pendingFillers = fillerUrls.map((u) => localHarness.fetchHttp("GET", route(u)));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      const busyPng = await localHarness.fetchHttp("GET", route(overPng.urls.preview!));
+      expect(busyPng.status).toBe(307);
+      expect(busyPng.headers.get("cache-control")).toBe("no-store");
+      const busyTiff = await localHarness.fetchHttp("GET", route(overTiff.urls.preview!));
+      expect(busyTiff.status).toBe(503);
+      expect(busyTiff.headers.get("retry-after")).toBe("1");
+
+      blocking = false;
+      unblock();
+      await Promise.all(pendingFillers);
+      // Neither item's `failedVariants` was poisoned: retrying now produces 200 previews.
+      expect((await localHarness.fetchHttp("GET", route(overPng.urls.preview!))).status).toBe(200);
+      expect((await localHarness.fetchHttp("GET", route(overTiff.urls.preview!))).status).toBe(200);
+    } finally {
+      blocking = false;
+      unblock?.();
+      for (const file of created) fs.rmSync(file, { force: true });
+    }
+
+    // Part B: Transient host RPC failure during remote preview() returns 503 Retry-After (non-native) without poisoning previewAttemptedVersion.
+    const heicRemote = path.join(remoteDir, "transient.heic");
+    fs.writeFileSync(heicRemote, Buffer.alloc(1024));
+    try {
+      const hSt = fs.statSync(heicRemote);
+      const hVer = `${Math.floor(hSt.mtimeMs)}-${hSt.size}`;
+      let hCalls = 0;
+      const hHarness = await load({
+        hostRpc: async () => {
+          hCalls += 1;
+          if (hCalls === 1) return { unchanged: true, version: hVer, sizeBytes: hSt.size, mtimeMs: Math.floor(hSt.mtimeMs) };
+          if (hCalls === 2) throw new Error("transient rpc timeout");
+          return {
+            unchanged: false,
+            version: hVer,
+            sizeBytes: hSt.size,
+            mtimeMs: Math.floor(hSt.mtimeMs),
+            width: 1200,
+            height: 900,
+            preview: { base64: Buffer.from("heic-jpg").toString("base64"), mime: "image/jpeg", width: 1200, height: 900 },
+          };
+        },
+      });
+      const seeded = ((await hHarness.callRpc("resolvePrimary", { source: remoteSource, path: heicRemote })) as { item: MediaItem }).item;
+      const firstTry = await hHarness.fetchHttp("GET", route(seeded.urls.preview!));
+      expect(firstTry.status).toBe(503);
+      expect(firstTry.headers.get("retry-after")).toBe("1");
+      const secondTry = await hHarness.fetchHttp("GET", route(seeded.urls.preview!));
+      expect(secondTry.status).toBe(200);
+      expect(await secondTry.text()).toBe("heic-jpg");
+      expect(hCalls).toBe(3);
+    } finally {
+      fs.rmSync(heicRemote, { force: true });
+    }
   });
 
   it.skipIf(!hasFfmpeg)("batched makeSprite produces full 12-tile JPEG and cleans strip temp files", async () => {

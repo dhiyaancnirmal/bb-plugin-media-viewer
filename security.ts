@@ -169,10 +169,11 @@ function hasBinaryDangerousMagic(bytes: Uint8Array): boolean {
   return false;
 }
 
-const ACTIVE_MARKUP_PREFIX = /^(?:<!doctype\b|<html\b|<head\b|<body\b|<script\b|<iframe\b|<object\b|<embed\b|<svg\b|<\?xml\b|<\?php\b)/i;
+const ACTIVE_MARKUP_PREFIX =
+  /^(?:<!doctype\b|<html\b|<head\b|<body\b|<script\b|<iframe\b|<object\b|<embed\b|<svg\b|<\?xml\b|<\?php\b|#extm3u\b|#ext-x-|ffconcat\s+version\b|\[playlist\])/i;
 const HTML_MARKUP_PREFIX = /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b|<script\b|<iframe\b|<object\b|<embed\b|<\?php\b)/i;
 
-/** Detect disguised HTML/script/SVG/XML/PHP, PDF, ZIP, scripts or native executables. */
+/** Detect disguised HTML/script/SVG/XML/PHP, playlists (HLS/ffconcat), PDF, ZIP, scripts or native executables. */
 export function isDangerousPayload(head: Uint8Array, options: { allowSvg?: boolean } = {}): boolean {
   if (head.length === 0) return false;
   if (hasBinaryDangerousMagic(head)) return true;
@@ -181,9 +182,38 @@ export function isDangerousPayload(head: Uint8Array, options: { allowSvg?: boole
   return ACTIVE_MARKUP_PREFIX.test(text);
 }
 
-const AVIF_BRANDS = new Set(["avif", "avis"]);
-const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1"]);
+const AVIF_BRANDS = new Set(["avif", "avis", "MA1B", "MA1A"]);
+const HEIC_EXACT_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"]);
+const GENERIC_HEIF_BRANDS = new Set(["mif1", "msf1", "miaf"]);
 const AUDIO_MP4_BRANDS = new Set(["M4A ", "M4B ", "M4P "]);
+const ISOBMFF_BOX_TYPES = new Set(["moov", "mdat", "free", "skip", "wide", "styp", "pnot", "uuid", "pdin"]);
+
+function detectIsoBmffMime(head: Uint8Array): string | null {
+  if (head.length < 8) return null;
+  const boxSize = ((head[0] << 24) | (head[1] << 16) | (head[2] << 8) | head[3]) >>> 0;
+  if (boxSize !== 0 && boxSize !== 1 && boxSize < 8) return null;
+  const boxType = asciiAt(head, 4, 4);
+  if (boxType === "ftyp" && head.length >= 12) {
+    const major = asciiAt(head, 8, 4);
+    if (AVIF_BRANDS.has(major)) return "image/avif";
+    if (HEIC_EXACT_BRANDS.has(major)) return "image/heic";
+    if (GENERIC_HEIF_BRANDS.has(major)) {
+      const end = boxSize >= 16 ? Math.min(head.length, boxSize) : head.length;
+      let sawHeic = false;
+      for (let off = 16; off + 4 <= end; off += 4) {
+        const compat = asciiAt(head, off, 4);
+        if (AVIF_BRANDS.has(compat)) return "image/avif";
+        if (HEIC_EXACT_BRANDS.has(compat)) sawHeic = true;
+      }
+      return sawHeic ? "image/heic" : "image/heif";
+    }
+    if (AUDIO_MP4_BRANDS.has(major)) return "audio/mp4";
+    if (major === "qt  ") return "video/quicktime";
+    return "video/mp4";
+  }
+  if (ISOBMFF_BOX_TYPES.has(boxType)) return "video/mp4";
+  return null;
+}
 
 /** Recognize canonical media MIME from leading magic bytes, or null when unrecognized/ambiguous. */
 export function detectMagicMime(head: Uint8Array): string | null {
@@ -199,9 +229,6 @@ export function detectMagicMime(head: Uint8Array): string | null {
     if (form === "WAVE") return "audio/wav";
   }
   if (head.length >= 2 && head[0] === 0x42 && head[1] === 0x4d) return "image/bmp";
-  if (head.length >= 4 && head[0] === 0x00 && head[1] === 0x00 && (head[2] === 0x01 || head[2] === 0x02) && head[3] === 0x00) {
-    return "image/x-icon";
-  }
   if (head.length >= 4) {
     if ((head[0] === 0x49 && head[1] === 0x49 && head[2] === 0x2a && head[3] === 0x00) || (head[0] === 0x4d && head[1] === 0x4d && head[2] === 0x00 && head[3] === 0x2a)) {
       return "image/tiff";
@@ -210,13 +237,11 @@ export function detectMagicMime(head: Uint8Array): string | null {
     if (asciiAt(head, 0, 4) === "OggS") return "audio/ogg";
     if (asciiAt(head, 0, 4) === "fLaC") return "audio/flac";
   }
-  if (head.length >= 12 && asciiAt(head, 4, 4) === "ftyp") {
-    const brand = asciiAt(head, 8, 4);
-    if (AVIF_BRANDS.has(brand)) return "image/avif";
-    if (HEIC_BRANDS.has(brand)) return "image/heic";
-    if (AUDIO_MP4_BRANDS.has(brand)) return "audio/mp4";
-    if (brand === "qt  ") return "video/quicktime";
-    return "video/mp4";
+  // Check ISO-BMFF before ICO: a 256- or 512-byte `ftyp`/`free`/`moov` box begins with `00 00 01 00` / `00 00 02 00`.
+  const iso = detectIsoBmffMime(head);
+  if (iso) return iso;
+  if (head.length >= 6 && head[0] === 0x00 && head[1] === 0x00 && (head[2] === 0x01 || head[2] === 0x02) && head[3] === 0x00 && (head[4] | (head[5] << 8)) > 0) {
+    return "image/x-icon";
   }
   return null;
 }
@@ -280,7 +305,8 @@ export function resolveSafeMime(head: Uint8Array, fileName: string): { ok: true;
   if (magic === "video/mp4" && (ext === "mp4" || ext === "m4v" || ext === "mov" || ext === "m4a")) return { ok: true, mime: claimedMime };
   if (magic === "video/quicktime" && (ext === "mov" || ext === "mp4")) return { ok: true, mime: claimedMime };
   if (magic === "audio/mp4" && ext === "m4a") return { ok: true, mime: claimedMime };
-  if (magic === "image/heic" && (ext === "heic" || ext === "heif")) return { ok: true, mime: claimedMime };
+  if ((magic === "image/heic" || magic === "image/heif") && (ext === "heic" || ext === "heif")) return { ok: true, mime: claimedMime };
+  if (magic === "image/heif" && ext === "avif") return { ok: true, mime: "image/avif" };
 
   const magicKind = magic.startsWith("image/") ? "image" : magic.startsWith("video/") ? "video" : "audio";
   if (magicKind !== claimedKind) {

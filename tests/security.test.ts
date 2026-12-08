@@ -11,7 +11,7 @@ import hostEntry from "../host.ts";
 import { MAX_PREVIEW_BYTES } from "../host-contract.ts";
 import { imageDimensions } from "../media.ts";
 import { inspectMp4Buffer } from "../mp4.ts";
-import { absolutePath, assertLoopbackUrl, isSafeFileName, openRegularFile, relativePath, resolveSafeMime } from "../security.ts";
+import { absolutePath, assertLoopbackUrl, detectMagicMime, isSafeFileName, openRegularFile, relativePath, resolveSafeMime } from "../security.ts";
 import plugin, { type MediaItem, type SiblingStub } from "../server.ts";
 import * as transcode from "../transcode.ts";
 import { hasFfmpeg, png } from "./fixtures.ts";
@@ -268,6 +268,9 @@ describe("MIME spoofing defense", () => {
     ["PE/MZ binary as GIF", "evil.gif", Buffer.from("MZ\x90\x00\x03\x00\x00\x00")],
     ["ZIP archive as PNG", "evil.png", Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])],
     ["shell shebang as JPG", "evil.jpg", Buffer.from("#!/bin/sh\nrm -rf /")],
+    ["HLS #EXTM3U playlist as MP4", "evil.mp4", Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1,\nfile:///etc/passwd\n")],
+    ["ffconcat script as MP4", "evil.mp4", Buffer.from("ffconcat version 1.0\nfile file:///etc/passwd\n")],
+    ["PLS playlist as MP3", "evil.mp3", Buffer.from("[playlist]\nFile1=file:///etc/passwd\n")],
     ["HTML disguised as SVG", "evil.svg", Buffer.from("<!DOCTYPE html><html><script>alert(1)</script></html>")],
     ["PNG bytes disguised as SVG", "evil.svg", Buffer.from(png(8, 8, 64))],
     ["PNG bytes disguised as MP4", "evil.mp4", Buffer.from(png(8, 8, 64))],
@@ -281,6 +284,103 @@ describe("MIME spoofing defense", () => {
     expect(resolveSafeMime(jpegHeader, "renamed.png")).toEqual({ ok: true, mime: "image/jpeg" });
     const bomSvg = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('<?xml version="1.0"?><!-- note --><!DOCTYPE svg><svg viewBox="0 0 1 1"/>')]);
     expect(resolveSafeMime(bomSvg, "icon.svg")).toEqual({ ok: true, mime: "image/svg+xml" });
+  });
+
+  it("classifies 256/512-byte ISO-BMFF boxes before ICO, requires ICO count > 0, and inspects compatible brands for mif1/miaf (P1-6)", () => {
+    // 256-byte ftyp box starts with 00 00 01 00 — must NOT be mistaken for ICO.
+    const mp4Box256 = Buffer.alloc(32);
+    mp4Box256.writeUInt32BE(256, 0);
+    mp4Box256.write("ftypisom", 4, "ascii");
+    expect(detectMagicMime(mp4Box256)).toBe("video/mp4");
+    expect(resolveSafeMime(mp4Box256, "clip.mp4")).toEqual({ ok: true, mime: "video/mp4" });
+
+    // 512-byte legacy QuickTime wide/free box starts with 00 00 02 00.
+    const movBox512 = Buffer.alloc(16);
+    movBox512.writeUInt32BE(512, 0);
+    movBox512.write("wide", 4, "ascii");
+    expect(detectMagicMime(movBox512)).toBe("video/mp4");
+    expect(resolveSafeMime(movBox512, "legacy.mov")).toEqual({ ok: true, mime: "video/quicktime" });
+
+    // Real ICO with count=1 vs malformed ICO with count=0.
+    expect(detectMagicMime(Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]))).toBe("image/x-icon");
+    expect(detectMagicMime(Buffer.from([0x00, 0x00, 0x01, 0x00, 0x00, 0x00]))).toBeNull();
+
+    // AVIF with generic major brand `mif1` and compatible brand `avif` at bytes 20..23.
+    const mif1Avif = Buffer.alloc(24);
+    mif1Avif.writeUInt32BE(24, 0);
+    mif1Avif.write("ftypmif1", 4, "ascii");
+    mif1Avif.write("miafavif", 16, "ascii");
+    expect(detectMagicMime(mif1Avif)).toBe("image/avif");
+    expect(resolveSafeMime(mif1Avif, "photo.avif")).toEqual({ ok: true, mime: "image/avif" });
+
+    // HEIC with generic major brand `miaf` and compatible brand `heic`.
+    const miafHeic = Buffer.alloc(24);
+    miafHeic.writeUInt32BE(24, 0);
+    miafHeic.write("ftypmiaf", 4, "ascii");
+    miafHeic.write("mif1heic", 16, "ascii");
+    expect(detectMagicMime(miafHeic)).toBe("image/heic");
+    expect(resolveSafeMime(miafHeic, "photo.heic")).toEqual({ ok: true, mime: "image/heic" });
+  });
+
+  it("blocks spoofed remote files signaled by host worker and rejects spoofed remote ingest before caching/ffprobe (P1-8)", async () => {
+    vi.mocked(transcode.detectTools).mockImplementation(async () => ({ ...transcode.NO_TOOLS, ffmpeg: true, ffprobe: true }));
+    const spoofVideo = path.join(remoteDir, "spoof.mp4");
+    const payload = Buffer.from("#EXTM3U\n#EXT-X-VERSION:3\nfile:///etc/hosts\n");
+    fs.writeFileSync(spoofVideo, payload);
+    const st = fs.statSync(spoofVideo);
+    const probeSpy = vi.spyOn(transcode, "probeVideo");
+
+    // Case A: real host entry flags `spoofed: true` -> server sets handle.spoofed, skips ingest, returns 415 even on mid-file Range.
+    const hostHarness = experimental_createHostEntryHarness(hostEntry, {
+      experimental_paths: { dataDir: path.join(root, "hdata"), tempDir: path.join(root, "htmp") },
+    });
+    const hostOut = await hostHarness.experimental_call("probeVideo", { path: spoofVideo, rootDir: null, knownVersion: null, wantPoster: true });
+    expect(hostOut).toMatchObject({ unchanged: false, spoofed: true, poster: null });
+    await hostHarness.experimental_dispose();
+
+    const harnessA = await load({ hostRpc: () => hostOut });
+    const itemA = ((await harnessA.callRpc("resolvePrimary", { source: remoteSource, path: spoofVideo })) as { item: MediaItem }).item;
+    expect(itemA.urls.poster).toBeNull();
+    expect(itemA.urls.compat).toBeNull();
+    expect((await harnessA.fetchHttp("GET", route(itemA.urls.original), { headers: { range: "bytes=5-15" } })).status).toBe(415);
+    expect(await harnessA.callRpc("cacheStats", {})).toMatchObject({ entries: 0 });
+
+    // Case B: even if a worker omits `spoofed`, ingest() verifies magic bytes before committing or running probeLocal/ffprobe.
+    const harnessB = await load({
+      hostRpc: () => ({
+        unchanged: false,
+        version: `${Math.floor(st.mtimeMs)}-${st.size}`,
+        sizeBytes: st.size,
+        mtimeMs: Math.floor(st.mtimeMs),
+        moovAtEnd: false,
+        width: 320,
+        height: 180,
+        durationSec: 1,
+        fps: 30,
+        codec: "h264",
+        poster: null,
+      }),
+    });
+    const itemB = ((await harnessB.callRpc("resolvePrimary", { source: remoteSource, path: spoofVideo })) as { item: MediaItem }).item;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(await harnessB.callRpc("cacheStats", {})).toMatchObject({ entries: 0 });
+    expect(probeSpy).not.toHaveBeenCalled();
+    expect((await harnessB.fetchHttp("GET", route(itemB.urls.original), { headers: { range: "bytes=5-15" } })).status).toBe(415);
+    fs.rmSync(spoofVideo, { force: true });
+  });
+
+  it.skipIf(!hasFfmpeg)("ffprobe/ffmpeg reject ffconcat playlist via -format_whitelist (P1-7)", async () => {
+    const actual = await vi.importActual<typeof import("../transcode.ts")>("../transcode.ts");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "media-wl-"));
+    try {
+      const playlist = path.join(dir, "evil.mp4");
+      const out = path.join(dir, "poster.jpg");
+      fs.writeFileSync(playlist, "ffconcat version 1.0\nfile file:///etc/hosts\n");
+      expect(await actual.probeVideo(playlist)).toBeNull();
+      expect(await actual.extractPoster(playlist, out)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("returns 415 on local spoofed HTML-as-PNG and never runs image conversion tools on it", async () => {

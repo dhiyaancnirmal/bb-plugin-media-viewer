@@ -72,15 +72,26 @@ export function fileStream(handle: fsp.FileHandle, range: { start: number; end: 
   const CHUNK = 256 * 1024;
   const stream = handle.createReadStream({ start: range.start, end: range.end, highWaterMark: CHUNK, autoClose: true });
   let closed = false;
-  const cleanup = () => signal.removeEventListener("abort", abort);
-  const abort = () => {
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const cleanup = () => signal.removeEventListener("abort", onAbort);
+  const stop = () => {
     closed = true;
     cleanup();
     stream.destroy();
   };
+  const onAbort = () => {
+    if (closed) return;
+    stop();
+    try {
+      streamController?.error(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    } catch {
+      // Already closed or cancelled.
+    }
+  };
   return new ReadableStream<Uint8Array>(
     {
       start(controller) {
+        streamController = controller;
         stream.on("data", (chunk) => {
           if (closed) return;
           const bytes = chunk as Buffer;
@@ -88,7 +99,7 @@ export function fileStream(handle: fsp.FileHandle, range: { start: number; end: 
             controller.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
             if ((controller.desiredSize ?? 1) <= 0) stream.pause();
           } catch {
-            abort();
+            stop();
           }
         });
         stream.once("end", () => {
@@ -112,14 +123,14 @@ export function fileStream(handle: fsp.FileHandle, range: { start: number; end: 
           }
         });
         stream.once("close", cleanup);
-        if (signal.aborted) abort();
-        else signal.addEventListener("abort", abort, { once: true });
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
       },
       pull() {
         if (!closed) stream.resume();
       },
       cancel() {
-        abort();
+        stop();
       },
     },
     { highWaterMark: 4 * CHUNK, size: (chunk) => chunk.byteLength },
@@ -225,10 +236,13 @@ const isStartupTimeoutError = (error: unknown) => /startup timed out/i.test(Stri
 /**
  * Per-host circuit breakers keeping remote link outages (`Host is not connected`, 504)
  * separate from host-worker issues (so a crashed worker still falls back to HTTP proxy).
+ * Compares request `startedAt` against `lastUpAt` so stale timeouts never trip a recovered host.
  */
 export class HostHealth {
   private readonly linkCooldown = new Map<string, number>();
+  private readonly lastLinkUpAt = new Map<string, number>();
   private readonly workerState = new Map<string, { failures: number; openUntil: number }>();
+  private readonly lastWorkerUpAt = new Map<string, number>();
 
   constructor(
     private readonly cooldownMs: number,
@@ -245,12 +259,16 @@ export class HostHealth {
     return false;
   }
 
-  markLinkDown(hostId: string | null): void {
-    if (hostId) setBounded(this.linkCooldown, hostId, Date.now() + this.cooldownMs, this.maxHosts);
+  markLinkDown(hostId: string | null, startedAt = Date.now()): void {
+    if (!hostId) return;
+    if (startedAt < (this.lastLinkUpAt.get(hostId) ?? 0)) return;
+    setBounded(this.linkCooldown, hostId, Date.now() + this.cooldownMs, this.maxHosts);
   }
 
-  markLinkUp(hostId: string | null): void {
-    if (hostId) this.linkCooldown.delete(hostId);
+  markLinkUp(hostId: string | null, at = Date.now()): void {
+    if (!hostId) return;
+    this.linkCooldown.delete(hostId);
+    setBounded(this.lastLinkUpAt, hostId, Math.max(at, this.lastLinkUpAt.get(hostId) ?? 0), this.maxHosts);
   }
 
   isWorkerOpen(hostId: string | null): boolean {
@@ -263,19 +281,22 @@ export class HostHealth {
     return false;
   }
 
-  markWorkerSuccess(hostId: string | null): void {
+  markWorkerSuccess(hostId: string | null, at = Date.now()): void {
     if (!hostId) return;
     this.workerState.delete(hostId);
-    this.linkCooldown.delete(hostId);
+    setBounded(this.lastWorkerUpAt, hostId, Math.max(at, this.lastWorkerUpAt.get(hostId) ?? 0), this.maxHosts);
+    this.markLinkUp(hostId, at);
   }
 
-  markWorkerFailure(hostId: string | null, error: unknown): void {
+  markWorkerFailure(hostId: string | null, error: unknown, startedAt = Date.now()): void {
     if (!hostId) return;
     if (isLinkDownError(error)) {
-      this.markLinkDown(hostId);
+      if (startedAt < (this.lastLinkUpAt.get(hostId) ?? 0)) return;
+      this.markLinkDown(hostId, startedAt);
       setBounded(this.workerState, hostId, { failures: this.workerFailThreshold, openUntil: Date.now() + this.cooldownMs }, this.maxHosts);
       return;
     }
+    if (startedAt < (this.lastWorkerUpAt.get(hostId) ?? 0)) return;
     const failures = (this.workerState.get(hostId)?.failures ?? 0) + 1;
     const openUntil = isStartupTimeoutError(error) || failures >= this.workerFailThreshold ? Date.now() + this.cooldownMs : 0;
     setBounded(this.workerState, hostId, { failures, openUntil }, this.maxHosts);
